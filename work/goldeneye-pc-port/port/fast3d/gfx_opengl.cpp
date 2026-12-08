@@ -1592,10 +1592,15 @@ extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const
     uint8_t* rgba = NULL;
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glFinish();
-    if (gl_es2) {
-        /* ES 2.0: only RGBA/UNSIGNED_BYTE is guaranteed readable; no glReadBuffer.
+    if (gl_es) {
+        /* ES: only RGBA/UNSIGNED_BYTE is guaranteed readable; no glReadBuffer.
          * The default framebuffer is the current read target. */
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (gl_es2) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        } else {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            glReadBuffer(GL_BACK);
+        }
         rgba = (uint8_t*)malloc((size_t)width * height * 4);
         if (!rgba) { free(pixels); return false; }
         glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
