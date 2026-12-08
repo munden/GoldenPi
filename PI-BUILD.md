@@ -85,3 +85,43 @@ Note: Mesa gives an ES **3.2** context for a "2.0es" request. To get a real
 ES 2.0 context on llvmpipe also set `MESA_GLES_VERSION_OVERRIDE=2.0`. Today the
 port then aborts: `Could not load OpenGL 2.1` (gfx_opengl.cpp), and it hardcodes
 `#version 300 es` shaders for any ES context.
+
+## Render size (low-resolution render + scale-up)
+
+Environment, set by the pi-games menu (`PG_*` wins, `GE_*` is the fallback):
+
+| `PG_RENDER_RES` | Behaviour |
+|---|---|
+| unset / `0` | draw straight to the screen at its own size (no off-screen target is created) |
+| `240`, `360`, `480`, `540`, `720`, any 64..4096 | that many lines, width = lines x screen aspect (even; 426x240 on 1280x720), scaled to fill the screen. Lines >= the screen height: native, off-screen step skipped |
+| `320x240`, `640x480`, any `WxH` | exactly that size; the game frames the scene for that shape; scaled up as far as it fits, centred, screen cleared to black first. Same size as the screen: native |
+
+`PG_RENDER_FILTER=nearest` gives hard pixels, anything else bilinear.
+
+How it works (`gfx_pc.cpp` decides, `gfx_opengl.cpp` draws):
+
+- `gfx_start_frame` computes the render size from the real screen size every frame (window resizes work) and, while it is
+  on, makes it `gfx_current_window_dimensions` / `gfx_current_dimensions`, so the aspect, viewport and scissor maths, the
+  HUD scaling and the 4:3 letterboxing all work in render pixels. The real size is `gfx_get_screen_dimensions()`.
+- The target is an RGBA texture (unsized format, `CLAMP_TO_EDGE`, no mipmaps: core ES 2.0, NPOT ok) plus a depth
+  renderbuffer: 24-bit with `GL_OES_depth24` (always on desktop GL / ES 3), otherwise 16-bit; the log says which
+  (`GL: render target 426x240 RGBA texture + 24-bit depth renderbuffer (GL_OES_depth24)`).
+- `gfx_run` calls `begin_scene` (bind the target) after `start_frame` and `end_scene` after the last draw. `end_scene`
+  first serves a pending web-remote picture (below), then draws one full-screen triangle with a tiny shader
+  (GLSL ES 1.00 on ES 2.0; also 1.20 / 1.30 / 3.00 es / 1.50 core, so it can be compared on GL 3). It saves and restores
+  program, texture unit 0 binding and active unit, vertex arrays (no VAO on ES 2.0: the scene's attribute arrays are
+  re-enabled and re-pointed), viewport, and scissor / depth-test / blend / cull enables, so the renderer's redundant-state
+  filter stays valid. MSAA is forced to 1 while a render size is in use.
+- Frame dumps (`GE_PCDUMP`, F12 screenshot) capture the final screen by default; `GE_PCDUMP_SRC=render` dumps the
+  low-resolution target (before scale-up) instead. Xvfb `SHOT=` always shows the final screen.
+- Web-remote picture (`s W`): once per frame, before scale-up, if `pgRemoteTakeFrameRequest()` returns a width, the
+  render target (or the back buffer when native) is read with `glReadPixels(RGBA, UNSIGNED_BYTE)` into a reused buffer and
+  handed to `pgRemoteWriteFrameBMP(pixels, w, h, 4, flip_y=1, out_w)`. Both are `weak` symbols declared in
+  `gfx_opengl.cpp`: without `port/src/pigames.c` linked in, nothing is read.
+
+Try it under qemu (true ES 2.0 context, 16:9 screen):
+
+```sh
+GEOM=1280x720x24 GL_VERSION=2.0es MESA_GLES_VERSION_OVERRIDE=2.0 PG_RENDER_RES=240 \
+  PG_RENDER_FILTER=nearest tools_pi/run-qemu.sh --debug-gl -level_33   # window size: [Window] Width/Height in data/ge007.ini
+```
