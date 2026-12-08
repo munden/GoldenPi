@@ -1,7 +1,9 @@
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <map>
 #include <unordered_map>
@@ -33,6 +35,7 @@ struct ShaderProgram {
     GLint frame_count_location;
     GLint noise_scale_location;
     GLint three_point_filter_locations[2];
+    GLint tex_size_locations[2]; /* legacy (no textureSize()) only: uniform vec2 uTexSizeN */
 };
 
 struct Framebuffer {
@@ -64,6 +67,30 @@ static char gl_glsl_version_str[16] = "130";
 static GLenum gl_mirror_clamp = GL_MIRROR_CLAMP_TO_EDGE;
 static bool gl_es = false;
 static bool gl_core_profile = false;
+/* "legacy" = no GLSL textureSize(), no VAO requirement, no framebuffer objects with
+ * multisampling: ES 2.0 (Raspberry Pi / VideoCore IV) and desktop GL < 3.0. */
+static bool gl_legacy = false;
+static bool gl_es2 = false;                 /* strictly an ES 2.0 context */
+static bool gl_ext_npot = true;             /* NPOT textures may use REPEAT and mipmaps */
+static bool gl_ext_aniso = false;
+static float gl_max_aniso_level = 1.0f;
+static GLint gl_max_vertex_attribs = 16;
+static GLint gl_max_varying_vectors = 16;
+static bool gl_debug_errors = false;        /* --debug-gl / GE_GLERR: per-frame glGetError drain */
+static uint32_t gl_error_total = 0;
+static uint32_t gl_frames_drained = 0;
+static uint32_t gl_stat_max_attribs = 0, gl_stat_max_varyings = 0;
+
+/* Per GL texture id size, for legacy shaders that cannot call textureSize(). */
+struct GfxTexSize { float w, h; };
+/* Deliberately leaked: the render thread can still be drawing while exit() runs static destructors. */
+static std::unordered_map<GLuint, GfxTexSize>& gl_tex_sizes = *new std::unordered_map<GLuint, GfxTexSize>();
+static GLuint gl_bound_tex[2];
+static int gl_active_tile = 0;
+static struct ShaderProgram* gl_current_prg = NULL;
+
+static const int GL_ES2_MAX_ATTRIBS = 8;    /* VideoCore IV (vc4) limits, enforced by self-check */
+static const int GL_ES2_MAX_VARYINGS = 8;
 
 static int gfx_opengl_get_max_texture_size() {
     GLint max_texture_size;
@@ -73,6 +100,51 @@ static int gfx_opengl_get_max_texture_size() {
 
 static const char* gfx_opengl_get_name() {
     return "OpenGL";
+}
+
+/* Is `name` in the context's extension list? (glad has no OES_* flags baked in.) */
+static bool has_gl_ext(const char* name) {
+    const size_t nlen = strlen(name);
+    if ((gl_core_profile || (GLVersion.major >= 3)) && glGetStringi != NULL) {
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; i++) {
+            const char* e = (const char*)glGetStringi(GL_EXTENSIONS, i);
+            if (e && strcmp(e, name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const char* exts = (const char*)glGetString(GL_EXTENSIONS);
+    while (exts && *exts) {
+        const char* sp = strchr(exts, ' ');
+        const size_t l = sp ? (size_t)(sp - exts) : strlen(exts);
+        if (l == nlen && strncmp(exts, name, nlen) == 0) {
+            return true;
+        }
+        exts += l;
+        while (*exts == ' ') {
+            exts++;
+        }
+    }
+    return false;
+}
+
+/* Debug aid (--debug-gl or env GE_GLERR): drain glGetError and log the first few. */
+static void gfx_opengl_drain_errors(const char* where) {
+    if (!gl_debug_errors) {
+        return;
+    }
+    for (int i = 0; i < 64; i++) {
+        const GLenum e = glGetError();
+        if (e == GL_NO_ERROR) {
+            break;
+        }
+        if (gl_error_total++ < 50) {
+            sysLogPrintf(LOG_WARNING, "GL: error 0x%04x at %s (frame %u)", (unsigned)e, where, frame_count);
+        }
+    }
 }
 
 static struct GfxClipParameters gfx_opengl_get_clip_parameters(void) {
@@ -93,9 +165,33 @@ static void gfx_opengl_vertex_array_set_attribs(struct ShaderProgram* prg) {
     }
 }
 
+/* Legacy shaders have no textureSize(): push the bound textures' sizes. The
+ * program must be current. Texture ids are recycled by the texture cache, so
+ * the map entry is rewritten on every upload. */
+static void gfx_opengl_push_tex_sizes(struct ShaderProgram* prg) {
+    for (int i = 0; i < 2; i++) {
+        if (prg->tex_size_locations[i] >= 0) {
+            auto it = gl_tex_sizes.find(gl_bound_tex[i]);
+            if (it != gl_tex_sizes.end()) {
+                glUniform2f(prg->tex_size_locations[i], it->second.w, it->second.h);
+            } else {
+                glUniform2f(prg->tex_size_locations[i], 1.0f, 1.0f);
+            }
+        }
+    }
+}
+
 static void gfx_opengl_set_uniforms(struct ShaderProgram* prg) {
     if (prg->frame_count_location >= 0) {
-        glUniform1i(prg->frame_count_location, frame_count);
+        if (gl_legacy) {
+            /* no int uniform feeding sin(); wrapped so fp16 fragment math keeps some precision */
+            glUniform1f(prg->frame_count_location, (float)(frame_count & 1023));
+        } else {
+            glUniform1i(prg->frame_count_location, frame_count);
+        }
+    }
+    if (gl_legacy) {
+        gfx_opengl_push_tex_sizes(prg);
     }
     if (prg->noise_scale_location >= 0) {
         glUniform1f(prg->noise_scale_location, current_noise_scale);
@@ -121,21 +217,53 @@ static void gfx_opengl_unload_shader(struct ShaderProgram* old_prg) {
 static void gfx_opengl_load_shader(struct ShaderProgram* new_prg) {
     // if (!new_prg) return;
     glUseProgram(new_prg->opengl_program_id);
+    gl_current_prg = new_prg;
     gfx_opengl_vertex_array_set_attribs(new_prg);
     gfx_opengl_set_uniforms(new_prg);
 }
 
+/* Generated-shader buffers. All appends are bounds-checked against g_shader_cap
+ * (set before each shader is built); overflow is fatal once generation is done. */
+#define VS_BUF_SIZE 8192
+#define FS_BUF_SIZE 32768
+static size_t g_shader_cap = 0;
+static bool g_shader_overflow = false;
+
 static void append_str(char* buf, size_t* len, const char* str) {
-    while (*str != '\0') {
-        buf[(*len)++] = *str++;
+    const size_t n = strlen(str);
+    if (*len + n + 1 > g_shader_cap) {
+        g_shader_overflow = true;
+        return;
     }
+    memcpy(buf + *len, str, n);
+    *len += n;
 }
 
 static void append_line(char* buf, size_t* len, const char* str) {
-    while (*str != '\0') {
-        buf[(*len)++] = *str++;
+    const size_t n = strlen(str);
+    if (*len + n + 2 > g_shader_cap) {
+        g_shader_overflow = true;
+        return;
     }
+    memcpy(buf + *len, str, n);
+    *len += n;
     buf[(*len)++] = '\n';
+}
+
+static void append_fmt(char* buf, size_t* len, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (*len + 1 >= g_shader_cap) {
+        g_shader_overflow = true;
+    } else {
+        const int n = vsnprintf(buf + *len, g_shader_cap - *len, fmt, ap);
+        if (n < 0 || (size_t)n >= g_shader_cap - *len) {
+            g_shader_overflow = true;
+        } else {
+            *len += (size_t)n;
+        }
+    }
+    va_end(ap);
 }
 
 #define RAND_NOISE "((random(vec3(floor(gl_FragCoord.xy * noise_scale), float(frame_count))) + 1.0) / 2.0)"
@@ -235,19 +363,116 @@ static void append_formula(char* buf, size_t* len, uint8_t c[2][4], bool do_sing
     }
 }
 
+/* Count the attribute slots / varying vectors a generated shader source declares,
+ * the way GLSL ES 1.00 appendix A counts them: every attribute takes one slot
+ * whatever its size; varyings are packed into vec4 rows (vec4 = 1 row, vec3 =
+ * 3 columns, vec2 = 2, float = 1; first fit, largest first). Works on the source
+ * text so it is independent of how the generator built it. */
+static void gfx_opengl_count_interface(const char* src, bool is_vs, int* attribs, int* varyings) {
+    int counts[5] = { 0 }; /* number of varyings of 1..4 components */
+    int attr = 0;
+    const char* p = src;
+    while (*p) {
+        const char* eol = strchr(p, '\n');
+        const size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[160];
+        snprintf(line, sizeof(line), "%.*s", (int)(len < sizeof(line) - 1 ? len : sizeof(line) - 1), p);
+        char q[32] = "", t[32] = "";
+        if (sscanf(line, "%31s %31s", q, t) == 2) {
+            const bool is_in = !strcmp(q, "attribute") || (is_vs && !strcmp(q, "INPUT")) || (is_vs && !strcmp(q, "in"));
+            const bool is_out = !strcmp(q, "varying") || !strcmp(q, "INPUT") || !strcmp(q, "OUTPUT") ||
+                                !strcmp(q, "in") || !strcmp(q, "out");
+            int comps = !strcmp(t, "float") ? 1 : !strcmp(t, "vec2") ? 2 : !strcmp(t, "vec3") ? 3 : !strcmp(t, "vec4") ? 4 : 0;
+            if (comps) {
+                if (is_vs) {
+                    if (is_in && strcmp(q, "OUTPUT") && strcmp(q, "varying") && strcmp(q, "out")) {
+                        attr++;
+                    } else if (is_out && (!strcmp(q, "OUTPUT") || !strcmp(q, "varying") || !strcmp(q, "out"))) {
+                        counts[comps]++;
+                    }
+                } else if (is_out && (!strcmp(q, "INPUT") || !strcmp(q, "varying") || !strcmp(q, "in"))) {
+                    counts[comps]++;
+                }
+            }
+        }
+        p += len + (eol ? 1 : 0);
+    }
+    int rows[64] = { 0 }; /* components used per row */
+    int nrows = counts[4];
+    for (int i = 0; i < counts[4]; i++) rows[i] = 4;
+    for (int c = 3; c >= 1; c--) {
+        for (int n = 0; n < counts[c]; n++) {
+            int r = -1;
+            for (int i = 0; i < nrows; i++) {
+                if (rows[i] + c <= 4) { r = i; break; }
+            }
+            if (r < 0 && nrows < 64) r = nrows++;
+            if (r >= 0) rows[r] += c;
+        }
+    }
+    if (attribs) *attribs = attr;
+    if (varyings) *varyings = nrows;
+}
+
 static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shader_id0, uint32_t shader_id1) {
     struct CCFeatures cc_features = { 0 };
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
 
-    char vs_buf[2048];
-    char fs_buf[8192];
+    char vs_buf[VS_BUF_SIZE];
+    char fs_buf[FS_BUF_SIZE];
     size_t vs_len = 0;
     size_t fs_len = 0;
     size_t num_floats = 4;
 
+    /* Per-vertex float stream layout (must match gfx_pc.cpp's vbo writer): the
+     * position vec4, then `items` in order. On legacy GL the stream after the
+     * position is re-declared as packed vec4 attributes/varyings (aP0.., vP0..)
+     * so that no shader exceeds vc4's 8 attributes / 8 varying vectors; the
+     * original names are #defined (fragment shader) to swizzles of those. */
+    struct StreamItem {
+        char name[24];
+        int size;
+    };
+    StreamItem items[24];
+    int num_items = 0;
+    auto add_item = [&](int size, const char* fmt, auto idx) {
+        snprintf(items[num_items].name, sizeof(items[num_items].name), fmt, idx);
+        items[num_items].size = size;
+        num_items++;
+    };
+    {
+        for (int i = 0; i < 2; i++) {
+            if (cc_features.used_textures[i]) {
+                add_item(2, "vTexCoord%d", i);
+                for (int j = 0; j < 2; j++) {
+                    if (cc_features.clamp[i][j]) {
+                        add_item(1, j == 0 ? "vTexClampS%d" : "vTexClampT%d", i);
+                    }
+                }
+            }
+        }
+        if (cc_features.opt_fog) {
+            add_item(4, "vFog%s", "");
+        }
+        if (cc_features.opt_grayscale) {
+            add_item(4, "vGrayscaleColor%s", "");
+        }
+        for (int i = 0; i < cc_features.num_inputs && num_items < 24; i++) {
+            add_item(cc_features.opt_alpha ? 4 : 3, "vInput%d", i + 1);
+        }
+    }
+    int rest_floats = 0;
+    for (int i = 0; i < num_items; i++) {
+        rest_floats += items[i].size;
+    }
+    const int num_chunks = (rest_floats + 3) / 4;
+
+    g_shader_cap = VS_BUF_SIZE;
+    g_shader_overflow = false;
+
     // Vertex shader
 
-    vs_len += sprintf(vs_buf + vs_len, "#version %s\n", gl_glsl_version_str);
+    append_fmt(vs_buf, &vs_len, "#version %s\n", gl_glsl_version_str);
 
     if (gl_es) {
         /* highp: the sky's clip-space w reaches ~2e5, past fp16 mediump's 65504. */
@@ -264,73 +489,105 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
 
     append_line(vs_buf, &vs_len, "INPUT vec4 aVtxPos;");
 
-    for (int i = 0; i < 2; i++) {
+    if (gl_legacy) {
+        for (int k = 0; k < num_chunks; k++) {
+            append_fmt(vs_buf, &vs_len, "INPUT vec4 aP%d;\n", k);
+            append_fmt(vs_buf, &vs_len, "OUTPUT vec4 vP%d;\n", k);
+        }
+        num_floats += rest_floats;
+    }
+
+    for (int i = 0; i < 2 && !gl_legacy; i++) {
         if (cc_features.used_textures[i]) {
-            vs_len += sprintf(vs_buf + vs_len, "INPUT vec2 aTexCoord%d;\n", i);
-            vs_len += sprintf(vs_buf + vs_len, "OUTPUT vec2 vTexCoord%d;\n", i);
+            append_fmt(vs_buf, &vs_len, "INPUT vec2 aTexCoord%d;\n", i);
+            append_fmt(vs_buf, &vs_len, "OUTPUT vec2 vTexCoord%d;\n", i);
             num_floats += 2;
             for (int j = 0; j < 2; j++) {
                 if (cc_features.clamp[i][j]) {
-                    vs_len += sprintf(vs_buf + vs_len, "INPUT float aTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
-                    vs_len += sprintf(vs_buf + vs_len, "OUTPUT float vTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
+                    append_fmt(vs_buf, &vs_len, "INPUT float aTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
+                    append_fmt(vs_buf, &vs_len, "OUTPUT float vTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
                     num_floats += 1;
                 }
             }
         }
     }
-    if (cc_features.opt_fog) {
+    if (cc_features.opt_fog && !gl_legacy) {
         append_line(vs_buf, &vs_len, "INPUT vec4 aFog;");
         append_line(vs_buf, &vs_len, "OUTPUT vec4 vFog;");
         num_floats += 4;
     }
 
-    if (cc_features.opt_grayscale) {
+    if (cc_features.opt_grayscale && !gl_legacy) {
         append_line(vs_buf, &vs_len, "INPUT vec4 aGrayscaleColor;");
         append_line(vs_buf, &vs_len, "OUTPUT vec4 vGrayscaleColor;");
         num_floats += 4;
     }
 
-    for (int i = 0; i < cc_features.num_inputs; i++) {
-        vs_len += sprintf(vs_buf + vs_len, "INPUT vec%d aInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
-        vs_len += sprintf(vs_buf + vs_len, "OUTPUT vec%d vInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
+    for (int i = 0; i < cc_features.num_inputs && !gl_legacy; i++) {
+        append_fmt(vs_buf, &vs_len, "INPUT vec%d aInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
+        append_fmt(vs_buf, &vs_len, "OUTPUT vec%d vInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
         num_floats += cc_features.opt_alpha ? 4 : 3;
     }
 
     append_line(vs_buf, &vs_len, "void main() {");
-    for (int i = 0; i < 2; i++) {
+    for (int k = 0; gl_legacy && k < num_chunks; k++) {
+        append_fmt(vs_buf, &vs_len, "    vP%d = aP%d;\n", k, k);
+    }
+    for (int i = 0; i < 2 && !gl_legacy; i++) {
         if (cc_features.used_textures[i]) {
-            vs_len += sprintf(vs_buf + vs_len, "    vTexCoord%d = aTexCoord%d;\n", i, i);
+            append_fmt(vs_buf, &vs_len, "    vTexCoord%d = aTexCoord%d;\n", i, i);
             for (int j = 0; j < 2; j++) {
                 if (cc_features.clamp[i][j]) {
-                    vs_len += sprintf(vs_buf + vs_len, "    vTexClamp%s%d = aTexClamp%s%d;\n", j == 0 ? "S" : "T", i,
+                    append_fmt(vs_buf, &vs_len, "    vTexClamp%s%d = aTexClamp%s%d;\n", j == 0 ? "S" : "T", i,
                                       j == 0 ? "S" : "T", i);
                 }
             }
         }
     }
-    if (cc_features.opt_fog) {
+    if (cc_features.opt_fog && !gl_legacy) {
         append_line(vs_buf, &vs_len, "    vFog = aFog;");
     }
-    if (cc_features.opt_grayscale) {
+    if (cc_features.opt_grayscale && !gl_legacy) {
         append_line(vs_buf, &vs_len, "    vGrayscaleColor = aGrayscaleColor;");
     }
-    for (int i = 0; i < cc_features.num_inputs; i++) {
-        vs_len += sprintf(vs_buf + vs_len, "    vInput%d = aInput%d;\n", i + 1, i + 1);
+    for (int i = 0; i < cc_features.num_inputs && !gl_legacy; i++) {
+        append_fmt(vs_buf, &vs_len, "    vInput%d = aInput%d;\n", i + 1, i + 1);
     }
 
     append_line(vs_buf, &vs_len, "    gl_Position = aVtxPos;");
     if (!GLAD_GL_ARB_depth_clamp) {
         // HACK: workaround for no GL_DEPTH_CLAMP
-        append_line(vs_buf, &vs_len, "    gl_Position.z *= 0.3f;");
+        append_line(vs_buf, &vs_len, "    gl_Position.z *= 0.3;");
     }
     append_line(vs_buf, &vs_len, "}");
 
+    if (g_shader_overflow || vs_len >= VS_BUF_SIZE) {
+        sysFatalError("Vertex shader source buffer overflow (ID %llx, %x)", (unsigned long long)shader_id0, shader_id1);
+    }
+
     // Fragment shader
 
-    fs_len += sprintf(fs_buf + fs_len, "#version %s\n", gl_glsl_version_str);
+    g_shader_cap = FS_BUF_SIZE;
+    g_shader_overflow = false;
 
-    if (gl_es) {
+    append_fmt(fs_buf, &fs_len, "#version %s\n", gl_glsl_version_str);
+
+    if (gl_es2) {
+        /* GL_FRAGMENT_PRECISION_HIGH is optional in ES 2.0 (absent on vc4). */
+        append_line(fs_buf, &fs_len, "#ifdef GL_FRAGMENT_PRECISION_HIGH");
+        append_line(fs_buf, &fs_len, "precision highp float;");
+        append_line(fs_buf, &fs_len, "#else");
         append_line(fs_buf, &fs_len, "precision mediump float;");
+        append_line(fs_buf, &fs_len, "#endif");
+    } else if (gl_es) {
+        append_line(fs_buf, &fs_len, "precision mediump float;");
+    }
+
+    /* precision qualifiers do not exist before GLSL 1.30 on desktop */
+    if (gl_es || gl_glsl_version >= 130) {
+        append_line(fs_buf, &fs_len, "#define LOWP lowp");
+    } else {
+        append_line(fs_buf, &fs_len, "#define LOWP");
     }
 
     if (gl_glsl_version >= 130) {
@@ -349,25 +606,51 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
 
     append_line(fs_buf, &fs_len, "#define TEX_OFFSET(tex, uv, texSize, off) SAMPLE_TEX(tex, uv - (off)/texSize)");
 
-    // append_line(fs_buf, &fs_len, "precision mediump float;");
-    for (int i = 0; i < 2; i++) {
+    if (gl_legacy) {
+        for (int k = 0; k < num_chunks; k++) {
+            append_fmt(fs_buf, &fs_len, "INPUT vec4 vP%d;\n", k);
+        }
+        /* Map the logical names onto swizzles of the packed varyings (read only). */
+        int off = 0;
+        for (int n = 0; n < num_items; n++) {
+            static const char comp[] = "xyzw";
+            append_fmt(fs_buf, &fs_len, "#define %s (", items[n].name);
+            if (items[n].size == 1) {
+                append_fmt(fs_buf, &fs_len, "vP%d.%c", off / 4, comp[off % 4]);
+            } else if ((off % 4) + items[n].size <= 4) {
+                append_fmt(fs_buf, &fs_len, "vP%d.", off / 4);
+                for (int c = 0; c < items[n].size; c++) {
+                    append_fmt(fs_buf, &fs_len, "%c", comp[(off + c) % 4]);
+                }
+            } else {
+                append_fmt(fs_buf, &fs_len, "vec%d(", items[n].size);
+                for (int c = 0; c < items[n].size; c++) {
+                    append_fmt(fs_buf, &fs_len, "%svP%d.%c", c ? ", " : "", (off + c) / 4, comp[(off + c) % 4]);
+                }
+                append_str(fs_buf, &fs_len, ")");
+            }
+            append_line(fs_buf, &fs_len, ")");
+            off += items[n].size;
+        }
+    }
+    for (int i = 0; i < 2 && !gl_legacy; i++) {
         if (cc_features.used_textures[i]) {
-            fs_len += sprintf(fs_buf + fs_len, "INPUT vec2 vTexCoord%d;\n", i);
+            append_fmt(fs_buf, &fs_len, "INPUT vec2 vTexCoord%d;\n", i);
             for (int j = 0; j < 2; j++) {
                 if (cc_features.clamp[i][j]) {
-                    fs_len += sprintf(fs_buf + fs_len, "INPUT float vTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
+                    append_fmt(fs_buf, &fs_len, "INPUT float vTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
                 }
             }
         }
     }
-    if (cc_features.opt_fog) {
+    if (cc_features.opt_fog && !gl_legacy) {
         append_line(fs_buf, &fs_len, "INPUT vec4 vFog;");
     }
-    if (cc_features.opt_grayscale) {
+    if (cc_features.opt_grayscale && !gl_legacy) {
         append_line(fs_buf, &fs_len, "INPUT vec4 vGrayscaleColor;");
     }
-    for (int i = 0; i < cc_features.num_inputs; i++) {
-        fs_len += sprintf(fs_buf + fs_len, "INPUT vec%d vInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
+    for (int i = 0; i < cc_features.num_inputs && !gl_legacy; i++) {
+        append_fmt(fs_buf, &fs_len, "INPUT vec%d vInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
     }
 
     if (cc_features.used_textures[0]) {
@@ -381,12 +664,18 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
             append_line(fs_buf, &fs_len, "uniform int three_point_filter1;");
     }
 
-    append_line(fs_buf, &fs_len, "uniform int frame_count;");
+    for (int i = 0; i < 2 && gl_legacy; i++) {
+        if (cc_features.used_textures[i]) {
+            append_fmt(fs_buf, &fs_len, "uniform vec2 uTexSize%d;\n", i);
+        }
+    }
+    /* legacy: frame_count is a float (wrapped on the CPU); float(frame_count) still works */
+    append_line(fs_buf, &fs_len, gl_legacy ? "uniform float frame_count;" : "uniform int frame_count;");
     append_line(fs_buf, &fs_len, "uniform float noise_scale;");
 
     append_line(fs_buf, &fs_len, "float random(in vec3 value) {");
-    append_line(fs_buf, &fs_len, "    float random = dot(sin(value), vec3(12.9898, 78.233, 37.719));");
-    append_line(fs_buf, &fs_len, "    return fract(sin(random) * 143758.5453);");
+    append_line(fs_buf, &fs_len, "    float rnd = dot(sin(value), vec3(12.9898, 78.233, 37.719));");
+    append_line(fs_buf, &fs_len, "    return fract(sin(rnd) * 143758.5453);");
     append_line(fs_buf, &fs_len, "}");
 
     if (current_filter_mode == FILTER_THREE_POINT) {
@@ -406,20 +695,25 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
         // used to have a const weight array, but apparently drivers for the GT620 don't like const array initializers
 
         if (current_filter_mode == FILTER_THREE_POINT)
-            append_line(fs_buf, &fs_len, "lowp vec4 hookTexture2D(in sampler2D t, in vec2 uv, in vec2 texSize, in int three_point_filter) {");
+            append_line(fs_buf, &fs_len, "LOWP vec4 hookTexture2D(in sampler2D t, in vec2 uv, in vec2 texSize, in int three_point_filter) {");
         else
-            append_line(fs_buf, &fs_len, "lowp vec4 hookTexture2D(in sampler2D t, in vec2 uv, in vec2 texSize) {");
+            append_line(fs_buf, &fs_len, "LOWP vec4 hookTexture2D(in sampler2D t, in vec2 uv, in vec2 texSize) {");
 
-        append_line(fs_buf, &fs_len, "    lowp vec4 cw = vec4(0.0);");
+        append_line(fs_buf, &fs_len, "    LOWP vec4 cw = vec4(0.0);");
         append_line(fs_buf, &fs_len, "    for (int i = 0; i < 16; ++i) {");
-        append_line(fs_buf, &fs_len, "        vec2 xy = vec2(float(i & 3), float(i >> 2));");
-        append_line(fs_buf, &fs_len, "        lowp float w = 0.009947 - length(xy) * 0.001;");
+        if (gl_legacy) {
+            /* no integer bit ops in GLSL ES 1.00 / 1.20 */
+            append_line(fs_buf, &fs_len, "        vec2 xy = vec2(mod(float(i), 4.0), floor(float(i) / 4.0));");
+        } else {
+            append_line(fs_buf, &fs_len, "        vec2 xy = vec2(float(i & 3), float(i >> 2));");
+        }
+        append_line(fs_buf, &fs_len, "        LOWP float w = 0.009947 - length(xy) * 0.001;");
         append_line(fs_buf, &fs_len, "        vec2 scaled_uv = uv + (vec2(-1.5) + xy) / texSize;");
 
         if (current_filter_mode == FILTER_THREE_POINT)
-            append_line(fs_buf, &fs_len, "        lowp vec4 tex = mix(SAMPLE_TEX(t, scaled_uv), filter3point(t, scaled_uv, texSize), float(three_point_filter));");
+            append_line(fs_buf, &fs_len, "        LOWP vec4 tex = mix(SAMPLE_TEX(t, scaled_uv), filter3point(t, scaled_uv, texSize), float(three_point_filter));");
         else
-            append_line(fs_buf, &fs_len, "        lowp vec4 tex = SAMPLE_TEX(t, scaled_uv);");
+            append_line(fs_buf, &fs_len, "        LOWP vec4 tex = SAMPLE_TEX(t, scaled_uv);");
 
         append_line(fs_buf, &fs_len, "        cw += vec4(tex.rgb * w, w);");
         append_line(fs_buf, &fs_len, "    }");
@@ -447,23 +741,27 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
         if (cc_features.used_textures[i]) {
             bool s = cc_features.clamp[i][0], t = cc_features.clamp[i][1];
 
-            fs_len += sprintf(fs_buf + fs_len, "    vec2 texSize%d = vec2(textureSize(uTex%d, 0));\n", i, i);
+            if (gl_legacy) {
+                append_fmt(fs_buf, &fs_len, "    vec2 texSize%d = uTexSize%d;\n", i, i);
+            } else {
+                append_fmt(fs_buf, &fs_len, "    vec2 texSize%d = vec2(textureSize(uTex%d, 0));\n", i, i);
+            }
 
             if (!s && !t) {
-                fs_len += sprintf(fs_buf + fs_len, "    vec2 vTexCoordAdj%d = vTexCoord%d;\n", i, i);
+                append_fmt(fs_buf, &fs_len, "    vec2 vTexCoordAdj%d = vTexCoord%d;\n", i, i);
             } else {
                 if (s && t) {
-                    fs_len += sprintf(fs_buf + fs_len,
+                    append_fmt(fs_buf, &fs_len,
                                       "    vec2 vTexCoordAdj%d = clamp(vTexCoord%d, 0.5 / texSize%d, "
                                       "vec2(vTexClampS%d, vTexClampT%d));\n",
                                       i, i, i, i, i);
                 } else if (s) {
-                    fs_len += sprintf(fs_buf + fs_len,
+                    append_fmt(fs_buf, &fs_len,
                                       "    vec2 vTexCoordAdj%d = vec2(clamp(vTexCoord%d.s, 0.5 / "
                                       "texSize%d.s, vTexClampS%d), vTexCoord%d.t);\n",
                                       i, i, i, i, i);
                 } else {
-                    fs_len += sprintf(fs_buf + fs_len,
+                    append_fmt(fs_buf, &fs_len,
                                       "    vec2 vTexCoordAdj%d = vec2(vTexCoord%d.s, clamp(vTexCoord%d.t, "
                                       "0.5 / texSize%d.t, vTexClampT%d));\n",
                                       i, i, i, i, i);
@@ -471,9 +769,9 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
             }
 
             if (current_filter_mode == FILTER_THREE_POINT)
-                fs_len += sprintf(fs_buf + fs_len, "    vec4 texVal%d = hookTexture2D(uTex%d, vTexCoordAdj%d, texSize%d, three_point_filter%d);\n", i, i, i, i, i);
+                append_fmt(fs_buf, &fs_len, "    vec4 texVal%d = hookTexture2D(uTex%d, vTexCoordAdj%d, texSize%d, three_point_filter%d);\n", i, i, i, i, i);
             else
-                fs_len += sprintf(fs_buf + fs_len, "    vec4 texVal%d = hookTexture2D(uTex%d, vTexCoordAdj%d, texSize%d);\n", i, i, i, i);
+                append_fmt(fs_buf, &fs_len, "    vec4 texVal%d = hookTexture2D(uTex%d, vTexCoordAdj%d, texSize%d);\n", i, i, i, i);
         }
     }
 
@@ -558,8 +856,38 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
 
     append_line(fs_buf, &fs_len, "}");
 
+    if (g_shader_overflow || fs_len >= FS_BUF_SIZE) {
+        sysFatalError("Fragment shader source buffer overflow (ID %llx, %x)", (unsigned long long)shader_id0, shader_id1);
+    }
+
     vs_buf[vs_len] = '\0';
     fs_buf[fs_len] = '\0';
+
+    /* Self-check against the ES 2.0 / vc4 limits (llvmpipe will not enforce them). */
+    {
+        int vs_attribs = 0, vs_varyings = 0, fs_varyings = 0;
+        gfx_opengl_count_interface(vs_buf, true, &vs_attribs, &vs_varyings);
+        gfx_opengl_count_interface(fs_buf, false, NULL, &fs_varyings);
+        const int n_varyings = vs_varyings > fs_varyings ? vs_varyings : fs_varyings;
+        const int max_attribs = gl_es2 ? std::min<int>(gl_max_vertex_attribs, GL_ES2_MAX_ATTRIBS) : gl_max_vertex_attribs;
+        const int max_varyings = gl_es2 ? std::min<int>(gl_max_varying_vectors, GL_ES2_MAX_VARYINGS) : gl_max_varying_vectors;
+        if ((uint32_t)vs_attribs > gl_stat_max_attribs || (uint32_t)n_varyings > gl_stat_max_varyings) {
+            if ((uint32_t)vs_attribs > gl_stat_max_attribs) gl_stat_max_attribs = vs_attribs;
+            if ((uint32_t)n_varyings > gl_stat_max_varyings) gl_stat_max_varyings = n_varyings;
+            sysLogPrintf(LOG_NOTE, "GL: shader interface new max: %u attributes, %u varying vectors (limits %d/%d)",
+                         gl_stat_max_attribs, gl_stat_max_varyings, max_attribs, max_varyings);
+        }
+        if (gl_debug_errors) {
+            sysLogPrintf(LOG_NOTE, "GL: shader (ID %llx, %x): %d attributes, %d varying vectors", (unsigned long long)shader_id0,
+                         shader_id1, vs_attribs, n_varyings);
+        }
+        if (vs_attribs > max_attribs || n_varyings > max_varyings) {
+            sysLogPrintf(LOG_WARNING,
+                         "GL: !!! LIMIT EXCEEDED: shader (ID %llx, %x) needs %d attributes / %d varying vectors, "
+                         "limits are %d / %d !!!",
+                         (unsigned long long)shader_id0, shader_id1, vs_attribs, n_varyings, max_attribs, max_varyings);
+        }
+    }
 
     const GLchar* sources[2] = { vs_buf, fs_buf };
     const GLint lengths[2] = { (GLint)vs_len, (GLint)fs_len };
@@ -570,12 +898,12 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     glCompileShader(vertex_shader);
     glGetShaderiv(vertex_shader, GL_COMPILE_STATUS, &success);
     if (!success) {
-        GLint max_length = 1024;
+        GLint max_length = 0;
         glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &max_length);
-        char error_log[1024];
-        glGetShaderInfoLog(vertex_shader, max_length, &max_length, &error_log[0]);
-        sysLogPrintf(LOG_ERROR, "Failed to compile this vertex shader (ID %llx, %x):\n%s", shader_id0, shader_id1, vs_buf);
-        sysFatalError("Vertex shader compilation failed:\n%s", error_log);
+        std::vector<char> error_log(max_length > 1 ? max_length : 1, 0);
+        glGetShaderInfoLog(vertex_shader, error_log.size(), &max_length, error_log.data());
+        sysLogPrintf(LOG_ERROR, "Failed to compile this vertex shader (ID %llx, %x):\n%s", (unsigned long long)shader_id0, shader_id1, vs_buf);
+        sysFatalError("Vertex shader compilation failed:\n%s", error_log.data());
     }
 
     GLuint fragment_shader = glCreateShader(GL_FRAGMENT_SHADER);
@@ -583,18 +911,29 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     glCompileShader(fragment_shader);
     glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &success);
     if (!success) {
-        GLint max_length = 1024;
+        GLint max_length = 0;
         glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &max_length);
-        char error_log[1024];
-        glGetShaderInfoLog(fragment_shader, max_length, &max_length, &error_log[0]);
-        sysLogPrintf(LOG_ERROR, "Failed to compile this fragment shader (ID %llx, %x):\n%s", shader_id0, shader_id1, fs_buf);
-        sysFatalError("Fragment shader compilation failed:\n%s", error_log);
+        std::vector<char> error_log(max_length > 1 ? max_length : 1, 0);
+        glGetShaderInfoLog(fragment_shader, error_log.size(), &max_length, error_log.data());
+        sysLogPrintf(LOG_ERROR, "Failed to compile this fragment shader (ID %llx, %x):\n%s", (unsigned long long)shader_id0, shader_id1, fs_buf);
+        sysFatalError("Fragment shader compilation failed:\n%s", error_log.data());
     }
 
     GLuint shader_program = glCreateProgram();
     glAttachShader(shader_program, vertex_shader);
     glAttachShader(shader_program, fragment_shader);
     glLinkProgram(shader_program);
+
+    glGetProgramiv(shader_program, GL_LINK_STATUS, &success);
+    if (!success) {
+        GLint max_length = 0;
+        glGetProgramiv(shader_program, GL_INFO_LOG_LENGTH, &max_length);
+        std::vector<char> error_log(max_length > 1 ? max_length : 1, 0);
+        glGetProgramInfoLog(shader_program, error_log.size(), &max_length, error_log.data());
+        sysLogPrintf(LOG_ERROR, "Failed to link shader program (ID %llx, %x).\nVertex shader:\n%s\nFragment shader:\n%s",
+                     (unsigned long long)shader_id0, shader_id1, vs_buf, fs_buf);
+        sysFatalError("Shader program link failed:\n%s", error_log.data());
+    }
 
     glDetachShader(shader_program, vertex_shader);
     glDetachShader(shader_program, fragment_shader);
@@ -608,7 +947,17 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     prg->attrib_sizes[cnt] = 4;
     ++cnt;
 
-    for (int i = 0; i < 2; i++) {
+    if (gl_legacy) {
+        for (int k = 0; k < num_chunks; k++) {
+            char name[16];
+            snprintf(name, sizeof(name), "aP%d", k);
+            prg->attrib_locations[cnt] = glGetAttribLocation(shader_program, name);
+            prg->attrib_sizes[cnt] = (uint8_t)std::min(4, rest_floats - 4 * k);
+            ++cnt;
+        }
+    }
+
+    for (int i = 0; i < 2 && !gl_legacy; i++) {
         if (cc_features.used_textures[i]) {
             char name[32];
             sprintf(name, "aTexCoord%d", i);
@@ -627,26 +976,25 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
         }
     }
 
-    if (cc_features.opt_fog) {
+    if (cc_features.opt_fog && !gl_legacy) {
         prg->attrib_locations[cnt] = glGetAttribLocation(shader_program, "aFog");
         prg->attrib_sizes[cnt] = 4;
         ++cnt;
     }
 
-    if (cc_features.opt_grayscale) {
+    if (cc_features.opt_grayscale && !gl_legacy) {
         prg->attrib_locations[cnt] = glGetAttribLocation(shader_program, "aGrayscaleColor");
         prg->attrib_sizes[cnt] = 4;
         ++cnt;
     }
 
-    for (int i = 0; i < cc_features.num_inputs; i++) {
+    for (int i = 0; i < cc_features.num_inputs && !gl_legacy; i++) {
         char name[16];
         sprintf(name, "aInput%d", i + 1);
         prg->attrib_locations[cnt] = glGetAttribLocation(shader_program, name);
         prg->attrib_sizes[cnt] = cc_features.opt_alpha ? 4 : 3;
         ++cnt;
     }
-
     prg->opengl_program_id = shader_program;
     prg->num_inputs = cc_features.num_inputs;
     prg->used_textures[0] = cc_features.used_textures[0];
@@ -669,8 +1017,11 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     prg->noise_scale_location = glGetUniformLocation(shader_program, "noise_scale");
     prg->three_point_filter_locations[0] = glGetUniformLocation(shader_program, "three_point_filter0");
     prg->three_point_filter_locations[1] = glGetUniformLocation(shader_program, "three_point_filter1");
+    prg->tex_size_locations[0] = gl_legacy ? glGetUniformLocation(shader_program, "uTexSize0") : -1;
+    prg->tex_size_locations[1] = gl_legacy ? glGetUniformLocation(shader_program, "uTexSize1") : -1;
 
     gfx_opengl_load_shader(prg);
+    gfx_opengl_drain_errors("shader creation");
 
     return prg;
 }
@@ -688,6 +1039,14 @@ static void gfx_opengl_shader_get_info(struct ShaderProgram* prg, uint8_t* num_i
 
 static void gfx_opengl_clear_shaders(void) {
     glUseProgram(0);
+    gl_current_prg = NULL;
+    if (gl_legacy && !opengl_vao) {
+        /* no VAO: attribute enables are global state; the old programs' arrays
+         * would otherwise stay enabled with locations the next program may not use */
+        for (GLint i = 0; i < gl_max_vertex_attribs; i++) {
+            glDisableVertexAttribArray(i);
+        }
+    }
     for (auto& pair : shader_program_pool) {
         glDeleteProgram(pair.second.opengl_program_id);
     }
@@ -702,6 +1061,21 @@ static GLuint gfx_opengl_new_texture(void) {
 
 static void gfx_opengl_delete_texture(uint32_t texID) {
     glDeleteTextures(1, &texID);
+    gl_tex_sizes.erase(texID);
+    for (int i = 0; i < 2; i++) {
+        if (gl_bound_tex[i] == texID) {
+            gl_bound_tex[i] = 0;
+        }
+    }
+}
+
+static bool gfx_opengl_tex_is_npot(GLuint id) {
+    auto it = gl_tex_sizes.find(id);
+    if (it == gl_tex_sizes.end()) {
+        return false;
+    }
+    const uint32_t w = (uint32_t)it->second.w, h = (uint32_t)it->second.h;
+    return (w & (w - 1)) || (h & (h - 1));
 }
 
 static void gfx_opengl_select_texture(int tile, GLuint texture_id, bool linear_filter) {
@@ -709,6 +1083,11 @@ static void gfx_opengl_select_texture(int tile, GLuint texture_id, bool linear_f
     glBindTexture(GL_TEXTURE_2D, texture_id);
 
     current_textures_linear_filter[tile] = linear_filter;
+    gl_bound_tex[tile] = texture_id;
+    gl_active_tile = tile;
+    if (gl_legacy && gl_current_prg) {
+        gfx_opengl_push_tex_sizes(gl_current_prg);
+    }
 }
 
 static void gfx_opengl_upload_texture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height, bool gen_mipmaps) {
@@ -744,10 +1123,30 @@ static void gfx_opengl_upload_texture(const uint8_t* rgba32_buf, uint32_t width,
         }
     }
 #endif
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
-	if (gen_mipmaps || current_filter_mode == FILTER_THREE_POINT) {
-		glGenerateMipmap(GL_TEXTURE_2D);
-	}
+    /* ES 2.0 requires the internal format to equal the format (unsized GL_RGBA). */
+    glTexImage2D(GL_TEXTURE_2D, 0, gl_legacy ? GL_RGBA : GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
+    if (gl_legacy) {
+        /* the texture bound to the active tile has (possibly new) dimensions */
+        gl_tex_sizes[gl_bound_tex[gl_active_tile]] = { (float)width, (float)height };
+        if (gl_current_prg) {
+            gfx_opengl_push_tex_sizes(gl_current_prg);
+        }
+    }
+    const bool npot = (width & (width - 1)) || (height & (height - 1));
+    if (npot && !gl_ext_npot) {
+        /* The sampler state may have been set before this (re)upload, with a
+         * stale size: make an NPOT texture complete without OES_texture_npot. */
+        GLint minf = 0;
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minf);
+        const bool lin = (minf == GL_LINEAR || minf == GL_LINEAR_MIPMAP_NEAREST || minf == GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lin ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    if ((gen_mipmaps || current_filter_mode == FILTER_THREE_POINT) && current_mipmap_filter_mode != MIPMAP_DISABLED &&
+        glGenerateMipmap != NULL && (gl_ext_npot || !npot)) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
 }
 
 static uint32_t gfx_cm_to_opengl(uint32_t val) {
@@ -780,6 +1179,12 @@ static void gfx_opengl_set_sampler_parameters(int tile, bool linear_filter, uint
         mipmaps = true;
     }
     mipmaps = mipmaps && (current_mipmap_filter_mode != MIPMAP_DISABLED);
+    /* Without GL_OES_texture_npot an NPOT texture can neither be mipmapped nor
+     * use a REPEAT wrap mode (it would be incomplete = black): no mips + clamp. */
+    const bool npot_fallback = !gl_ext_npot && gfx_opengl_tex_is_npot(gl_bound_tex[tile]);
+    if (npot_fallback) {
+        mipmaps = false;
+    }
     const int mip_idx = mipmaps ? current_mipmap_filter_mode : 0;
     const GLint min_filter = linear_filter ? min_filters[current_filter_mode][mip_idx] : GL_NEAREST;
     const GLint max_filter = linear_filter && (current_filter_mode == FILTER_LINEAR) ? GL_LINEAR : GL_NEAREST;
@@ -788,12 +1193,12 @@ static void gfx_opengl_set_sampler_parameters(int tile, bool linear_filter, uint
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, max_filter);
 
-    if (mipmaps) {
+    if (mipmaps && gl_ext_aniso) {
         glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, current_anisotropy_level);
     }
 
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gfx_cm_to_opengl(cms));
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gfx_cm_to_opengl(cmt));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, npot_fallback ? GL_CLAMP_TO_EDGE : gfx_cm_to_opengl(cms));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, npot_fallback ? GL_CLAMP_TO_EDGE : gfx_cm_to_opengl(cmt));
 }
 
 static void gfx_opengl_set_depth_mode(bool depth_test, bool depth_update, bool depth_compare, bool depth_source_prim, uint16_t zmode) {
@@ -903,6 +1308,11 @@ static void gfx_opengl_enable_debug(void) {
 }
 
 static bool gfx_opengl_supports_framebuffers(void) {
+    if (gl_es2) {
+        /* ES 2.0 has no multisampled renderbuffers, glBlitFramebuffer, glReadBuffer or
+         * packed depth-stencil: draw straight into the default framebuffer. */
+        return false;
+    }
     if (GLVersion.major > 2) {
         // GL3.0+ supports everything we need, but we'll still check it for sanity
         return (glad_glFramebufferRenderbuffer && glad_glBlitFramebuffer && glad_glRenderbufferStorageMultisample);
@@ -920,6 +1330,9 @@ static bool gfx_opengl_supports_framebuffers(void) {
 }
 
 static bool gfx_opengl_supports_shaders(void) {
+    if (gl_es) {
+        return true; /* ES 2.0 has GLSL ES 1.00, ES 3.x 3.00 es */
+    }
     if (GLVersion.major > 2) {
         // should support GLSL130+
         return true;
@@ -1010,15 +1423,21 @@ static void gfx_opengl_init_extensions(void) {
 }
 
 static void gfx_opengl_init(void) {
-    if (!gladLoadGLLoader(gl_load_proc) || glGetString == NULL || glEnable == NULL) {
-        sysFatalError("Could not load OpenGL.\nReported SDL error: %s", SDL_GetError());
-    }
-
     // check if we're using ES or core, which have more limited feature sets
+    // (needed before loading: ES contexts need glad's GLES loader, not the desktop one)
     int val = 0;
     SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &val);
     gl_core_profile = (val == SDL_GL_CONTEXT_PROFILE_CORE);
     gl_es = (val == SDL_GL_CONTEXT_PROFILE_ES);
+
+    if (!(gl_es ? gladLoadGLES2Loader(gl_load_proc) : gladLoadGLLoader(gl_load_proc)) || glGetString == NULL ||
+        glEnable == NULL) {
+        sysFatalError("Could not load OpenGL.\nReported SDL error: %s", SDL_GetError());
+    }
+
+    gl_es2 = gl_es && GLVersion.major == 2;
+    gl_legacy = (gl_es && GLVersion.major == 2) || (!gl_es && GLVersion.major < 3);
+    gl_debug_errors = sysArgCheck("--debug-gl") || getenv("GE_GLERR") != NULL;
 
     gfx_opengl_init_extensions();
 
@@ -1028,9 +1447,9 @@ static void gfx_opengl_init(void) {
         gfx_opengl_log_info();
     }
 
-    if (GLVersion.major < 2 || (GLVersion.major == 2 && GLVersion.minor < 1)) {
+    if (GLVersion.major < 2 || (!gl_es && GLVersion.major == 2 && GLVersion.minor < 1)) {
         const char *ver = (const char *)glGetString(GL_VERSION);
-        sysFatalError("Could not load OpenGL 2.1.\nReported version: %d.%d (%s)",
+        sysFatalError("Could not load OpenGL 2.1 / ES 2.0.\nReported version: %d.%d (%s)",
             GLVersion.major, GLVersion.minor, ver ? ver : "unknown");
     }
 
@@ -1046,16 +1465,58 @@ static void gfx_opengl_init(void) {
         gfx_framebuffers_enabled = false;
     }
 
+    if (gl_legacy) {
+        glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &gl_max_vertex_attribs);
+        glGetIntegerv(GL_MAX_VARYING_VECTORS, &gl_max_varying_vectors);
+        if (glGetError() != GL_NO_ERROR || gl_max_varying_vectors <= 0) {
+            /* desktop 2.1 has no VARYING_VECTORS: derive it from the float count */
+            GLint f = 32;
+            glGetIntegerv(GL_MAX_VARYING_FLOATS, &f);
+            gl_max_varying_vectors = f / 4;
+            glGetError();
+        }
+        sysLogPrintf(LOG_NOTE, "GL: legacy path: MAX_VERTEX_ATTRIBS=%d MAX_VARYING_VECTORS=%d (self-check limits for ES2: %d/%d)",
+                     gl_max_vertex_attribs, gl_max_varying_vectors, GL_ES2_MAX_ATTRIBS, GL_ES2_MAX_VARYINGS);
+        /* NPOT textures with REPEAT / mipmaps need GL_OES_texture_npot (core in desktop 2.0+) */
+        gl_ext_npot = !gl_es || has_gl_ext("GL_OES_texture_npot") || has_gl_ext("GL_ARB_texture_non_power_of_two");
+        if (getenv("GE_GL_NO_NPOT")) {
+            gl_ext_npot = false; /* test hook: exercise the fallback path */
+        }
+        if (!gl_ext_npot) {
+            sysLogPrintf(LOG_WARNING, "GL: GL_OES_texture_npot missing: NPOT textures use clamp and no mipmaps");
+        }
+    }
+    gl_ext_aniso = has_gl_ext("GL_EXT_texture_filter_anisotropic") || has_gl_ext("GL_ARB_texture_filter_anisotropic") ||
+                   (!gl_es && (GLVersion.major > 4 || (GLVersion.major == 4 && GLVersion.minor >= 6)));
+    if (gl_ext_aniso) {
+        GLfloat a = 1.0f;
+        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &a);
+        if (glGetError() == GL_NO_ERROR && a >= 1.0f) {
+            gl_max_aniso_level = a;
+        }
+    }
+    if (current_anisotropy_level > (int)gl_max_aniso_level) {
+        current_anisotropy_level = (int)gl_max_aniso_level;
+    }
+
     if ((GLVersion.major < 4 || GLVersion.minor < 4) && !GLAD_GL_ARB_texture_mirror_clamp_to_edge) {
         // GL_MIRROR_CLAMP_TO_EDGE unsupported
         gl_mirror_clamp = GL_MIRRORED_REPEAT;
     }
 
     // determine GLSL version
-    if (gl_es) {
+    if (gl_es2) {
+        // GLSL ES 1.00 (ES 2.0, e.g. vc4); the generator picks attribute/varying/texture2D/gl_FragColor below 130
+        gl_glsl_version = 100;
+        snprintf(gl_glsl_version_str, sizeof(gl_glsl_version_str), "100");
+    } else if (gl_es) {
         // ES has its own numbering scheme, but it should support 300 even on 3.1 and 3.2
         gl_glsl_version = 300;
         snprintf(gl_glsl_version_str, sizeof(gl_glsl_version_str), "%d es", gl_glsl_version);
+    } else if (!gl_core_profile && gl_legacy) {
+        // desktop GL 2.1: GLSL 1.20 (textureSize() is replaced by a uniform)
+        gl_glsl_version = 120;
+        snprintf(gl_glsl_version_str, sizeof(gl_glsl_version_str), "%d", gl_glsl_version);
     } else if (!gl_core_profile) {
         // in compat profile we can just request the lowest possible
         gl_glsl_version = 130;
@@ -1079,7 +1540,10 @@ static void gfx_opengl_init(void) {
     if (gl_core_profile || gl_es) {
         // warn user that funny things can happen
         sysLogPrintf(LOG_WARNING, "GL: using core profile or ES, watch out for errors");
-        // core/es will explode if we don't use a VAO for our VBO
+    }
+    if ((gl_core_profile || (gl_es && GLVersion.major >= 3)) && glGenVertexArrays != NULL) {
+        // core/es3 will explode if we don't use a VAO for our VBO
+        // (ES 2.0 and compat profiles work with the plain client attribute state)
         glGenVertexArrays(1, &opengl_vao);
         glBindVertexArray(opengl_vao);
     }
@@ -1091,6 +1555,8 @@ static void gfx_opengl_init(void) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     framebuffers.resize(1); // for the default screen buffer
+
+    gfx_opengl_drain_errors("init");
 }
 
 static void gfx_opengl_on_resize(void) {
@@ -1102,6 +1568,12 @@ static void gfx_opengl_start_frame(void) {
 
 static void gfx_opengl_end_frame(void) {
     glFlush();
+    if (gl_debug_errors) {
+        gfx_opengl_drain_errors("end of frame");
+        if (++gl_frames_drained % 100 == 0) {
+            sysLogPrintf(LOG_NOTE, "GL: error drain: %u GL errors in %u frames", gl_error_total, gl_frames_drained);
+        }
+    }
 }
 
 /* Frame capture (dev tool, env GE_PCDUMP) — see gfx_opengl.h. TEMP D70: read
@@ -1117,11 +1589,27 @@ extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const
     size_t n = (size_t)width * height * 3;
     uint8_t* pixels = (uint8_t*)malloc(n);
     if (!pixels) return false;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glReadBuffer(GL_BACK);
+    uint8_t* rgba = NULL;
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glFinish();
-    glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+    if (gl_es2) {
+        /* ES 2.0: only RGBA/UNSIGNED_BYTE is guaranteed readable; no glReadBuffer.
+         * The default framebuffer is the current read target. */
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        rgba = (uint8_t*)malloc((size_t)width * height * 4);
+        if (!rgba) { free(pixels); return false; }
+        glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        for (size_t i = 0; i < (size_t)width * height; i++) {
+            pixels[i * 3 + 0] = rgba[i * 4 + 0];
+            pixels[i * 3 + 1] = rgba[i * 4 + 1];
+            pixels[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        free(rgba);
+    } else {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+    }
     {
         GLenum e = glGetError();
         if (e) sysLogPrintf(LOG_WARNING, "dump_bound_fbo: glReadPixels err 0x%x (%ux%u)", (unsigned)e, width, height);
@@ -1150,6 +1638,11 @@ static int gfx_opengl_create_framebuffer() {
     size_t i = framebuffers.size();
     framebuffers.resize(i + 1);
 
+    if (!gfx_framebuffers_enabled) {
+        /* no GL objects at all (ES 2.0 has no usable FBO path here); clrbuf stays 0 */
+        return i;
+    }
+
     GLuint clrbuf;
     glGenTextures(1, &clrbuf);
     glBindTexture(GL_TEXTURE_2D, clrbuf);
@@ -1158,10 +1651,6 @@ static int gfx_opengl_create_framebuffer() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glBindTexture(GL_TEXTURE_2D, 0);
     framebuffers[i].clrbuf = clrbuf;
-
-    if (!gfx_framebuffers_enabled) {
-        return i;
-    }
 
     GLuint clrbuf_msaa;
     glGenRenderbuffers(1, &clrbuf_msaa);
@@ -1188,6 +1677,10 @@ static void gfx_opengl_update_framebuffer_parameters(int fb_id, uint32_t width, 
 
     width = max(width, 1U);
     height = max(height, 1U);
+
+    if (!gfx_framebuffers_enabled) {
+        msaa_level = 1; /* scene draws to the default framebuffer: no multisampling, no GL_MAX_SAMPLES query */
+    }
 
     if (msaa_level > 1) {
         /* Requesting more samples than the GPU supports is an error, not a clamp. */
@@ -1337,6 +1830,14 @@ void gfx_opengl_select_texture_fb(int fb_id) {
     glBindTexture(GL_TEXTURE_2D, framebuffers[fb_id].clrbuf);
 
     current_textures_linear_filter[0] = true;
+    gl_bound_tex[0] = framebuffers[fb_id].clrbuf;
+    gl_active_tile = 0;
+    if (gl_legacy) {
+        gl_tex_sizes[gl_bound_tex[0]] = { (float)framebuffers[fb_id].width, (float)framebuffers[fb_id].height };
+        if (gl_current_prg) {
+            gfx_opengl_push_tex_sizes(gl_current_prg);
+        }
+    }
 }
 
 void gfx_opengl_copy_framebuffer(int fb_dst, int fb_src, int left, int top, bool flip_y, bool use_back) {
@@ -1407,9 +1908,7 @@ void gfx_opengl_set_mipmap_filter(MipmapFilteringMode mode) {
 }
 
 static int gfx_opengl_get_max_anisotropy_level() {
-	GLfloat max_aniso_level;
-	glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &max_aniso_level);
-	return (int)max_aniso_level;
+	return gl_ext_aniso ? (int)gl_max_aniso_level : 1;
 }
 
 static void gfx_opengl_set_anisotropy_level(int level) {
