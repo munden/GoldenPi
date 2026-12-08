@@ -49,6 +49,7 @@ void gfx_set_mipmap_filter(enum MipmapFilteringMode mode);
 void gfx_set_fix_mip_textures(int on);
 void gfx_set_wrap_fix(int on);
 void gfx_set_anisotropy_level(int level);  /* 1 = off; clamped to GL max */
+void gfx_set_present_pane(int x, int y, int w, int h);   /* online: show this canvas rect full screen (w == 0: off) */
 void gfx_set_safe_area_crop(int on);       /* crop the N64 TV-overscan safe-area margin instead of showing it as black bars */
 /* On-window pixel rect (top-left origin) the full VI logical canvas (0,0)-
  * (SCREEN_WIDTH, SCREEN_HEIGHT) currently maps to, honoring the safe-area

@@ -198,6 +198,8 @@ extern void portNetJoyEnable(int32_t players);
 extern void portNetJoyDisable(void);
 extern void portNetPeekLocalPad(int8_t *sx, int8_t *sy, uint16_t *btn);
 
+extern void gfx_set_present_pane(int x, int y, int w, int h);
+
 static uint32_t hMix(uint32_t h, uint32_t v)
 {
     h ^= v; h *= 16777619u; h ^= h >> 15;
@@ -485,6 +487,7 @@ void portNetStageEnd(void)
     }
     if (!M.active) return;
     portNetJoyDisable();
+    gfx_set_present_pane(0, 0, 0, 0);
     inputNetLock(0);
     pinOptions(0);
     M.active = 0;
@@ -534,6 +537,11 @@ void portNetFrame(void)
         M.F++;
     }
     F = M.F;
+    {   /* presentation only: the local pane fills the screen, state keeps the split layout everywhere */
+        struct player *lp = g_playerPointers[M.you];
+        if (lp && lp->viewx > 0 && lp->viewy > 0 && !envInt("GE_NETSPLIT", 0))
+            gfx_set_present_pane((int)lp->viewleft, (int)lp->viewtop, (int)lp->viewx, (int)lp->viewy);
+    }
 
     /* inputs for F from everyone (our own were produced `delay` frames ago) */
     waitStart = sysGetMicroseconds();

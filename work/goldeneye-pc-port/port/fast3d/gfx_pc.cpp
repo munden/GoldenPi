@@ -2611,7 +2611,32 @@ static void gfx_sp_extra_geometry_mode(uint32_t clear, uint32_t set) {
     gfx_update_aspect_mode();
 }
 
+/* Online play: the game state keeps the 2/4 player split-screen layout on every machine (so all
+ * machines compute identical passes) and only the presentation differs: the local player's pane is
+ * scaled about its centre to cover the whole canvas (uniform scale, so no distortion; the part of the
+ * pane that falls outside is cropped) and every other pane lands outside the window. */
+static int g_present_pane[4] = { 0, 0, 0, 0 };   /* x, y, w, h in canvas units; w == 0: off */
+static bool g_present_bypass = false;
+extern "C" void gfx_set_present_pane(int x, int y, int w, int h) {
+    g_present_pane[0] = x; g_present_pane[1] = y; g_present_pane[2] = w; g_present_pane[3] = h;
+}
+
+static void gfx_present_pane_xform(XYWidthHeight* area) {
+    if (g_present_bypass || g_present_pane[2] <= 0 || g_present_pane[3] <= 0) return;
+    const float pw = (float)g_present_pane[2], ph = (float)g_present_pane[3];
+    const float sx = (float)SCREEN_WIDTH / pw, sy = (float)SCREEN_HEIGHT / ph;
+    const float s = sx > sy ? sx : sy;
+    const float ox = (float)g_present_pane[0] + pw * 0.5f, oy = (float)g_present_pane[1] + ph * 0.5f;
+    const float x = (float)SCREEN_WIDTH * 0.5f + ((float)area->x - ox) * s;
+    const float b = (float)SCREEN_HEIGHT * 0.5f + ((float)area->y - oy) * s;
+    area->x = (int16_t)std::lround(x);
+    area->y = (int16_t)std::lround(b);
+    area->width = (uint32_t)std::lround((float)area->width * s);
+    area->height = (uint32_t)std::lround((float)area->height * s);
+}
+
 static void gfx_adjust_viewport_or_scissor(XYWidthHeight* area, bool preserve_aspect = false) {
+    gfx_present_pane_xform(area);
     // HACK: assume all target framebuffers have the same aspect
     // Use floor/ceil to ensure scissor fully contains the logical region
     // and prevents sub-pixel gaps at viewport edges
@@ -2682,7 +2707,9 @@ static void gfx_adjust_viewport_or_scissor(XYWidthHeight* area, bool preserve_as
  * and gfx_current_game_window_viewport's documented convention. */
 extern "C" void gfx_get_ui_screen_rect(int32_t *outX, int32_t *outY, int32_t *outW, int32_t *outH) {
     struct XYWidthHeight area = { 0, (int16_t)SCREEN_HEIGHT, (uint32_t)SCREEN_WIDTH, (uint32_t)SCREEN_HEIGHT };
+    g_present_bypass = true;
     gfx_adjust_viewport_or_scissor(&area, false);
+    g_present_bypass = false;
     *outX = area.x;
     *outY = area.y;
     *outW = (int32_t)area.width;

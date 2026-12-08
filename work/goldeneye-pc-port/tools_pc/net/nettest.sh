@@ -19,9 +19,23 @@ k=1
 while [ $k -le "$N" ]; do
   GE_NETPORT=$PORT GE_NETNAME=P$k sh "$HERE/mkinst.sh" "$OUT/i$k" ${W:-320} ${H:-240}
   if [ $k = 1 ]; then M=host; else M=join; fi
-  ( cd "$OUT/i$k" && GE_NETTEST=$M GE_NETPLAYERS=$N GE_NETSLOT=$k SHOT_DIR=$OUT/i$k \
-      timeout "$((SECS+20))" xvfb-run -a "$BIN" > run.log 2>&1 ) &
+  if [ -n "${SHOTAT:-}" ]; then
+    # own Xvfb per instance (display :$((SHOTBASE+k))) so the harness can screenshot it
+    Xvfb ":$((${SHOTBASE:-120}+k))" -screen 0 ${W:-320}x${H:-240}x24 >/dev/null 2>&1 & PIDS="$PIDS $!"
+    sleep 0.5
+    ( cd "$OUT/i$k" && DISPLAY=":$((${SHOTBASE:-120}+k))" GE_NETTEST=$M GE_NETPLAYERS=$N GE_NETSLOT=$k \
+        timeout "$((SECS+20))" "$BIN" > run.log 2>&1 ) &
+  else
+    ( cd "$OUT/i$k" && GE_NETTEST=$M GE_NETPLAYERS=$N GE_NETSLOT=$k SHOT_DIR=$OUT/i$k \
+        timeout "$((SECS+20))" xvfb-run -a "$BIN" > run.log 2>&1 ) &
+  fi
   PIDS="$PIDS $!"
   k=$((k+1))
 done
-sleep "$SECS"
+if [ -n "${SHOTAT:-}" ]; then
+  sleep "$SHOTAT"
+  j=1; while [ $j -le "$N" ]; do DISPLAY=":$((${SHOTBASE:-120}+j))" import -window root "$OUT/shot-i$j.png" 2>/dev/null; j=$((j+1)); done
+  sleep "$((SECS-SHOTAT))"
+else
+  sleep "$SECS"
+fi
