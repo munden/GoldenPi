@@ -36,6 +36,8 @@ done
 # so any assert() in the shims behaves like the reference builds.
 FLAGS="-DUSE_GLES=1 $CPU_FLAGS -I/usr/include/$TRIPLE/SDL2 -I/usr/include/$TRIPLE ${EXTRA_CFLAGS:-}"
 
+mkdir -p "$(dirname "$BUILD_DIR")"   # the configure log lives next to BUILD_DIR
+
 export PKG_CONFIG_LIBDIR="$LIBDIR/pkgconfig:/usr/share/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR=/
 

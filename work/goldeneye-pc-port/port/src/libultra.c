@@ -1562,10 +1562,13 @@ int osSetTimer(OSTimer *timer, OSTime start, OSTime period,
     }
     if (!pt) return -1;
 
+    pt->active = 0;
+    __sync_synchronize();
     pt->os = timer;
-    pt->active = 1;
     pt->periodUs = (uint32_t)portCyclesToUs(period);
     pt->fireUs = sysGetMicroseconds() + portCyclesToUs(start);
+    __sync_synchronize();
+    pt->active = 1;   /* publish last: the tick thread polls `active` */
     sysLogPrintf(LOG_NOTE, "timer set: t=%p start=%lluus period=%uus mq=%p",
                  (void *)timer, (unsigned long long)portCyclesToUs(start),
                  pt->periodUs, (void *)mq);
@@ -1592,10 +1595,19 @@ static void portServiceTimers(void)
         PortTimer *pt = &g_ptimers[i];
         if (!pt->active) continue;
         while (pt->fireUs <= now) {
+            OSMesgQueue *fmq = pt->os->mq;
+            OSMesg fmsg = pt->os->msg;
             sysLogPrintf(LOG_NOTE, "timer fire: t=%p mq=%p",
-                         (void *)pt->os, (void *)pt->os->mq);
-            osSendMesg(pt->os->mq, pt->os->msg, OS_MESG_NOBLOCK);
-            if (!pt->periodUs) { pt->active = 0; break; }
+                         (void *)pt->os, (void *)fmq);
+            /* A one-shot must be retired BEFORE its message is posted: the
+             * receiver can wake at once and re-arm the same OSTimer
+             * (bossInitMainthreadData does, 4 times in a row); retiring it
+             * afterwards could clobber that fresh arming and the next
+             * osRecvMesg would then block forever (black screen on a loaded
+             * host). */
+            if (!pt->periodUs) pt->active = 0;
+            osSendMesg(fmq, fmsg, OS_MESG_NOBLOCK);
+            if (!pt->periodUs) break;
             pt->fireUs += pt->periodUs;
         }
     }
