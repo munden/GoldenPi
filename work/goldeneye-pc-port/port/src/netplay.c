@@ -20,6 +20,8 @@
 #include "input.h"
 /* game state read for the desync hash (read-only) */
 #include "player.h"
+#include "stan.h"
+extern void stanResetHits(void);
 
 /* game globals (src/game/front.c, mp_weapon.c, boss.c); int-sized enums. */
 extern int32_t selected_num_players, MP_stage_selected, selected_stage, game_length,
@@ -110,6 +112,8 @@ typedef struct Pad { int8_t sx, sy; uint16_t btn; } Pad;
 
 static struct Match {
     int      pending;           /* START seen, stage not loaded yet */
+    int      offline;           /* GE_MPTEST: local scripted pads, no network (dev/regression) */
+    uint32_t offF;             /* offline: game frames fed so far */
     int      active;            /* lockstep running (pads + frame loop owned) */
     int      started;           /* first net frame done */
     NetStart start;
@@ -263,11 +267,88 @@ static void localPad(uint32_t frame, Pad *p)
     p->btn &= (uint16_t)~0x1000;               /* START: no pause online */
 }
 
+/* Dev only (GE_MPTEST): steer towards the nearest other player and shoot, so a scripted
+ * offline match produces kills. Reads live game state; never used online. */
+static uint32_t huntLos[4], huntFrames[4];
+static void huntPad(int slot, uint32_t frame, Pad *p)
+{
+    struct player *me = g_playerPointers[slot], *t = 0;
+    float best = 1e30f, dx = 0, dz = 0, want, err;
+    int los = 0;
+    int i, sgn = envInt("GE_MPSIGN", 1);
+    (void)frame;
+    if (!me || !me->prop) return;
+    {   /* stuck against a wall: back off and turn for a while */
+        static float lx[4], lz[4]; static uint32_t chk[4], esc[4]; static int dir[4];
+        uint32_t f = frame;
+        if (f >= chk[slot] + 30) {
+            float mx = me->prop->pos.x - lx[slot], mz = me->prop->pos.z - lz[slot];
+            if (mx * mx + mz * mz < 30.f * 30.f && esc[slot] < f) {
+                esc[slot] = f + 45; dir[slot] = (mix32(f * 31u + (uint32_t)slot) & 1) ? 1 : -1;
+            }
+            lx[slot] = me->prop->pos.x; lz[slot] = me->prop->pos.z; chk[slot] = f;
+        }
+        if (esc[slot] > f) {
+            p->sx = (int8_t)(dir[slot] * 60); p->sy = 0;
+            p->btn &= (uint16_t)~(0x0008 | 0x0004 | 0x2000);
+            p->btn |= (esc[slot] - f > 25) ? 0x0004 : 0x0008;
+            return;
+        }
+    }
+    for (i = 0; i < M.n; i++) {          /* nearest player that is in line of sight */
+        struct player *o = g_playerPointers[i];
+        StandTile *stn;
+        float x, z, d, y, ty;
+        if (i == slot || !o || !o->prop || o->bonddead) continue;
+        x = o->prop->pos.x - me->prop->pos.x; z = o->prop->pos.z - me->prop->pos.z;
+        d = x * x + z * z;
+        if (d >= best) continue;
+        stn = me->prop->stan; y = me->prop->pos.y; ty = o->prop->pos.y;
+        stanResetHits();
+        if (stanTestLineUnobstructed(&stn, me->prop->pos.x, me->prop->pos.z, o->prop->pos.x, o->prop->pos.z,
+                CDTYPE_OBJS | CDTYPE_DOORS | CDTYPE_PATHBLOCKER | CDTYPE_AIOPAQUE, y, y, ty, ty) != 0) {
+            best = d; t = o; dx = x; dz = z; los = 1;
+        }
+    }
+    huntFrames[slot & 3]++; if (los) huntLos[slot & 3]++;
+    /* alternate: 100 frames of exploring (random walk from botPad), 100 of hunting */
+    p->btn &= (uint16_t)~(0x4000 | 0x0010);     /* no weapon switching / R-aim in the offline test */
+    if (!t || !los) {
+        p->btn |= 0x0008;                                   /* wander: mostly forward */
+        return;
+    }
+    want = atan2f(dx, dz) * 57.2957795f;
+    err = want - me->vv_theta;
+    while (err > 180.f) err -= 360.f;
+    while (err < -180.f) err += 360.f;
+    {
+        float st = err * 1.2f * (float)sgn;
+        if (st > 70.f) st = 70.f; if (st < -70.f) st = -70.f;
+        p->sx = (int8_t)st;
+    }
+    p->btn &= (uint16_t)~(0x0008 | 0x0004 | 0x2000);
+    if (err < 20.f && err > -20.f) {                       /* forward when roughly aligned, fire in bursts */
+        if (best > 250.f * 250.f) p->btn |= 0x0008;
+        if ((frame % 6) < 3 && err < 8.f && err > -8.f) p->btn |= 0x2000;
+    }
+    p->sy = 0;
+    if (frame % 60 == 0 && slot == 0 && M.offline) sysLogPrintf(LOG_NOTE, "hunt err=%.1f", (double)err);
+}
+
 /* Called by joy.c once per game frame. */
 int portNetPadGet(int player, int8_t *sx, int8_t *sy, uint16_t *btn)
 {
     Pad *p;
     *sx = 0; *sy = 0; *btn = 0;
+    if (M.offline && !M.active) {              /* scripted local pads for every player */
+        Pad b;
+        if (player < 0 || player >= M.n) return 0;
+        if (player == 0) M.offF++;
+        botPad(player, M.offF, &b);
+        if (envInt("GE_MPHUNT", 1)) huntPad(player, M.offF, &b);
+        *sx = b.sx; *sy = b.sy; *btn = b.btn & (uint16_t)~0x1000;
+        return 1;
+    }
     if (!M.active || player < 0 || player >= M.n || M.F < (uint32_t)M.delay) return 0;
     if (player != M.you && M.F >= M.recvNext[player]) return 0;     /* dropped: neutral */
     p = &M.in[player][M.F & (RING - 1)];
@@ -345,6 +426,12 @@ void portNetStageLoad(int stage)
     (void)stage;
     if (!M.pending) return;
     M.pending = 0;
+    if (M.offline) {                      /* local scripted match: just feed pads */
+        M.offF = 0;
+        portNetJoyEnable(M.n);
+        sysLogPrintf(LOG_NOTE, "mptest: stage loaded (stage=%d players=%d)", stage, M.n);
+        return;
+    }
 
     /* per-player choices: exchange, wait for everyone */
     msg[0] = 1; msg[1] = (uint8_t)M.localChar; msg[2] = (uint8_t)M.localStyle;
@@ -391,6 +478,11 @@ void portNetStageLoad(int stage)
 void portNetStageEnd(void)
 {
     /* a pending match survives the title screen's own demo stop */
+    if (M.offline && !M.active) {
+        portNetJoyDisable();
+        sysLogPrintf(LOG_NOTE, "mptest: stage left");
+        return;
+    }
     if (!M.active) return;
     portNetJoyDisable();
     inputNetLock(0);
@@ -510,8 +602,107 @@ void portNetFrame(void)
 /* ---- headless test walker (GE_NETTEST=host|join) ----------------------- */
 
 
+/* GE_MPTEST=<players 2..4>: offline split-screen with scripted pads (dev regression).
+ * GE_MPSTAGE = index into multi_stage_setups (1..), GE_MPLEN = game length index,
+ * GE_MPSCEN, GE_MPWPN, GE_NETBOTSEED. Logs scores every 120 frames. */
+/* Dev scaffolding (GE_MPMEET=<frame>): MP spawn pads are >= 1000 units apart and blind scripted
+ * pads rarely meet in the time a headless run has, so at that feed frame every other player is
+ * moved next to player 0 with the same steps a (re)spawn takes (bondview2.c). Combat, hits,
+ * kills and scoring then run through the real game code. Never used online. */
+static void mpMeet(void)
+{
+    struct player *p0 = g_playerPointers[0];
+    int k;
+    if (!p0 || !p0->prop) return;
+    for (k = 1; k < M.n; k++) {
+        struct player *pk = g_playerPointers[k];
+        coord3d pos;
+        if (!pk || !pk->prop) continue;
+        set_cur_player(k);
+        {
+            float th = p0->vv_theta * 0.01745329252f, a = th + 1.5707963f * (float)(k - 1);
+            pos.x = p0->prop->pos.x + 170.0f * sinf(a); pos.z = p0->prop->pos.z + 170.0f * cosf(a);
+            pk->vv_theta = p0->vv_theta + 180.0f + 90.0f * (float)(k - 1);   /* face p0 */
+            if (pk->vv_theta >= 360.f) pk->vv_theta -= 360.f;
+        }
+        pos.y = p0->prop->pos.y;
+        change_player_pos_to_target(&pk->field_488, &pos, p0->prop->stan);
+        pk->prop->pos = pos; pk->bondprevpos = pos;
+        pk->prop->stan = p0->prop->stan;
+        {
+            float rad = pk->vv_theta * 0.01745329252f;
+            pk->field_488.theta_transform.x = -sinf(rad); pk->field_488.theta_transform.y = 0.0f; pk->field_488.theta_transform.z = cosf(rad);
+            pk->field_3B8.x = pk->field_488.pos.x / 0.100000024f;
+            pk->field_3B8.y = pk->field_488.pos.y / 0.100000024f;
+            pk->field_3B8.z = pk->field_488.pos.z / 0.100000024f;
+        }
+        pk->stanHeight = p0->stanHeight; pk->field_70 = p0->field_70; pk->field_6C = p0->field_6C;
+    }
+    set_cur_player(0);
+    sysLogPrintf(LOG_NOTE, "mptest: meet (dev assist) at p0=%.0f,%.0f,%.0f", (double)p0->prop->pos.x, (double)p0->prop->pos.y, (double)p0->prop->pos.z);
+}
+
+extern int32_t D_80048394, g_MpTime;   /* match clock and time limit (lv.c) */
+
+static int mpTestTick(int atTitle)
+{
+    static int mode = -1, frames, started, tick;
+    int i;
+    if (mode < 0) mode = envInt("GE_MPTEST", 0);
+    if (!mode) return 0;
+    tick++;
+    if (started && envInt("GE_MPMEET", 0) && M.offF > 200 && (M.offF % (uint32_t)envInt("GE_MPMEET", 600)) == 0) mpMeet();
+    if (started && envInt("GE_MPSKIP", 0) && M.offF == (uint32_t)envInt("GE_MPSKIP", 0) && g_MpTime > 0) {
+        D_80048394 = g_MpTime - 400;   /* dev: jump the match clock to 6 s before the time limit */
+        sysLogPrintf(LOG_NOTE, "mptest: clock skipped to limit-400 (limit %d)", (int)g_MpTime);
+    }
+    if (started && tick % 120 == 0) {
+        float d01 = (g_playerPointers[0] && g_playerPointers[1] && g_playerPointers[0]->prop && g_playerPointers[1]->prop)
+            ? hypotf(g_playerPointers[0]->prop->pos.x - g_playerPointers[1]->prop->pos.x, g_playerPointers[0]->prop->pos.z - g_playerPointers[1]->prop->pos.z) : -1.f;
+        sysLogPrintf(LOG_NOTE, "mptest: los=%u/%u,%u/%u", huntLos[0], huntFrames[0], huntLos[1], huntFrames[1]);
+        sysLogPrintf(LOG_NOTE, "mptest: t=%d d01=%.0f stage=%d feed=%u pts=%d,%d,%d,%d hp=%.2f,%.2f", tick, (double)d01, (int)g_StageNum, M.offF,
+                     (int)get_points_for_mp_player(0), (int)get_points_for_mp_player(1),
+                     M.n > 2 ? (int)get_points_for_mp_player(2) : 0, M.n > 3 ? (int)get_points_for_mp_player(3) : 0,
+                     g_playerPointers[0] ? (double)g_playerPointers[0]->bondhealth : -1.0,
+                     g_playerPointers[1] ? (double)g_playerPointers[1]->bondhealth : -1.0);
+        if (tick % 300 == 0)
+            for (i = 0; i < M.n; i++)
+                if (g_playerPointers[i])
+                    sysLogPrintf(LOG_NOTE, "mptest: player %d pos %.0f,%.0f,%.0f theta=%.0f item=%d view %dx%d at %d,%d dead=%d", i,
+                                 g_playerPointers[i]->prop ? (double)g_playerPointers[i]->prop->pos.x : 0.0,
+                                 g_playerPointers[i]->prop ? (double)g_playerPointers[i]->prop->pos.y : 0.0,
+                                 g_playerPointers[i]->prop ? (double)g_playerPointers[i]->prop->pos.z : 0.0,
+                                 (double)g_playerPointers[i]->vv_theta, (int)g_playerPointers[i]->hand_item[0], (int)g_playerPointers[i]->viewx,
+                                 (int)g_playerPointers[i]->viewy, (int)g_playerPointers[i]->viewleft,
+                                 (int)g_playerPointers[i]->viewtop, (int)g_playerPointers[i]->bonddead);
+    }
+    if (!atTitle || started) return 1;
+    if (++frames < 90) return 1;
+    started = 1;
+    memset(&M, 0, sizeof M);
+    M.offline = 1;
+    M.n = mode < 2 ? 2 : mode > 4 ? 4 : mode;
+    M.botSeed = (uint32_t)envInt("GE_NETBOTSEED", 1);
+    gamemode = GAMEMODE_MULTI_;
+    selected_difficulty = DIFFICULTY_MULTI_;
+    selected_num_players = M.n;
+    for (i = 0; i < NET_MAX_PLAYERS; i++) { player_char[i] = i; player_handicap[i] = 5; controlstyle_player[i] = 0; }
+    reset_mp_options_for_scenario(envInt("GE_MPSCEN", 0));
+    scenario = envInt("GE_MPSCEN", 0);
+    game_length = envInt("GE_MPLEN", 4);
+    if (scenario == 0) setMPWeaponSet(envInt("GE_MPWPN", 0));
+    MP_stage_selected = envInt("GE_MPSTAGE", 1);
+    selected_stage = multi_stage_setups[MP_stage_selected].stage_id;
+    lvlSetSelectedDifficulty(DIFFICULTY_MULTI_);
+    M.pending = 1;
+    bossSetLoadedStage(selected_stage);
+    sysLogPrintf(LOG_NOTE, "mptest: start players=%d mpstage=%d stage=%d len=%d", M.n, MP_stage_selected, selected_stage, game_length);
+    return 1;
+}
+
 void portNetIdleTick(int atTitle)
 {
+    if (mpTestTick(atTitle)) return;
     static int mode = -1;          /* 0 off, 1 host, 2 join */
     static int frames, phase;
     static uint64_t nextAct;

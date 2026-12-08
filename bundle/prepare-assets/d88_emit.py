@@ -494,8 +494,10 @@ for line in open(TABLE):
     if m:
         table_names.append(m.group(1))
 
+# Solo stage setups ("Usetup*Z") and the multiplayer variants ("Ump_setup*Z",
+# prop.c proplvreset2 prepends "mp_" after the 'U' when 2+ players are in).
 usetup_names = sorted(set(n for n in table_names
-                           if n.startswith("Usetup") and n.endswith("Z")))
+                           if (n.startswith("Usetup") or n.startswith("Ump_setup")) and n.endswith("Z")))
 
 manifest = []
 chunks = []
@@ -505,7 +507,7 @@ os.makedirs(OUT_DIR, exist_ok=True)
 bin_path = os.path.join(OUT_DIR, "pccg.bin")
 man_path = os.path.join(OUT_DIR, "manifest.csv")
 def is_usetup_row(nm):
-    return nm.startswith("Usetup") and nm.endswith("Z")
+    return (nm.startswith("Usetup") or nm.startswith("Ump_setup")) and nm.endswith("Z")
 
 def emit(name, data):
     global cur_off

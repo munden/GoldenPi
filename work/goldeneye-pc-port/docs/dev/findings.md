@@ -12239,3 +12239,38 @@ Full campaign (or at minimum Silo → Caverns/Cradle) with **`GE_D322=1 GE_D204=
 - All pools healthy while audio is bad → back to the mixer/reverb state classes (re-open M-65's ruled-out list with a long-session `GE_AUDIODUMP`).
 
 **Status:** OPEN — static triage complete, probe shipped, awaiting campaign capture. Cross-ref: D202/M-65+M-66b (ownerless-loop leak class + expiration), D207 (8-cap starvation design notes), D305 (pool/list desync observation), D204 (pipeline pacing + `GE_D204` monitor), D248/D250 (frame pacing, fixed), issue #87.
+
+
+## D323 — Multiplayer stage setups (`Ump_setup*Z`) were never converted; any 2+ player stage load crashed in `proplvreset2` (2026-12-08)
+
+**Status:** FIXED (converter + sidecar; `d88_emit.py` in `tools_pc/` and `bundle/prepare-assets/`, kept identical).
+
+Symptom: START of any multiplayer match crashed at stage load, `proplvreset2` (`prop.c` pathwaypoint walk) reading a raw big-endian setup blob. Cause: `proplvreset2` prepends `mp_` to the setup name when `getPlayerCount() >= 2` (`Ump_setup<lvl>Z`), but `d88_emit.py` only selected names starting `Usetup`, so the 13 MP-only setup files (ame arch ark ash cave crad cryp dish imp oat ref sevb statue) were not in `pccg-<region>/manifest.csv`; the file layer then served untouched N64 data. Fix: select `Usetup*Z` and `Ump_setup*Z` in both the emit loop and the `--regen` row filter. Result: 34 setup rows (21 solo + 13 MP), sidecar 3,658,154 bytes, all converter self-checks pass, and every pre-existing row is byte-identical to the previous output (checked row by row). Rows 86 of 256 (`PCCG_MAX_FILES`), no cap change needed. Users must re-run `prepare-assets.py` (or `d88_emit.py --regen`) once.
+
+## D324 — `getPropForHeldItem` -1 reaches `modelLoad(-1)` in multiplayer: `enum PROP` is unsigned on GCC (porting-notes D3 class) (2026-12-08)
+
+**Status:** FIXED (`src/bondconstants.h`, `PROP__PORT_SIGNED = -1` under `#ifdef PORT`).
+
+`sub_GAME_7F09B398` (`player.c`) tests `prop >= 0` on the return of `getPropForHeldItem`, which returns -1 for fists/unarmed. With an all-non-negative enum GCC makes the type unsigned, the test is always true and `something_with_generating_object` calls `modelLoad(-1)` (`PitemZ_entries[-1].header` NULL, SIGSEGV on the first multiplayer frame). Same fix as D142/D65. No stored value or enum size changes.
+
+## D325 — Split-screen panes were stretched to the whole window by the safe-area crop (2026-12-08)
+
+**Status:** FIXED (`port/fast3d/gfx_pc.cpp`, `gfx_calc_and_set_viewport`).
+
+The single-player safe-area crop caches the most recent SP viewport and remaps every Y against it. With 2 or 4 players each pane (320x109, 160x109 in N64 units) became that cache in turn, so one pane filled the window and the others were drawn over it (screenshot: only one full-screen first-person view). Now a viewport narrower than 90% or shorter than 60% of the screen resets the cache to the passthrough sentinel, so panes render in place. Single player and menus are unchanged (their viewports are full width and tall).
+
+## D326 — SIGFPE in the texture importers when a tile has no SETTILE (4-player) (2026-12-08)
+
+**Status:** FIXED (`port/fast3d/gfx_pc.cpp`, `tile_lsb()`).
+
+`import_texture_*` computed `height = size_bytes / rdp.texture_tile[tile].line_size_bytes`; in 4-player Temple a tile reached the importer with `line_size_bytes == 0` and the process died with a divide error (no crash log: SIGFPE is not caught by `crash.c`). The importers now use the tile's value, else the loaded block's own line size, else 1.
+
+## D327 — SIGSEGV when a multiplayer puppet fires crouched with a rifle: `crouched_rifle_firing_animation_groupA` never resolved (2026-12-08)
+
+**Status:** FIXED, NEEDS MAINTAINER SIGN-OFF (`src/game/initactorpropstuff.c`, `#ifdef PORT` block after the group resolvers). It is a `src/game` edit that restores an N64 link-order dependence (same family as the existing `#ifdef PORT` terminator in `chr.c`) and changes no decomp logic, but it is not strictly the pointer-width exception, so rule 2 asks for sign-off.
+
+Fault address 0xb88 in `modelConstrainOrWrapAnimFrame` via `modelSetAnimation` via `playerTick` (`bondview2.c`, the `setanim` block). Instrumented (`D327 badanim=b84 group=1 sub=5 ftval=b84`): `firing_animation_groups[1][5]` is `crouched_rifle_firing_animation_groupA`, whose first word is still the raw animation-table offset 0xb84, so `anim` (read as `*(s32*)firingtable`) was a small offset used as a pointer. On N64 `crouched_rifle_firing_animation_group1` has no terminator, the resolver ran on into groupA (linked right after) and resolved it implicitly; an earlier port workaround in `chr.c` terminated group1 with a copy of that entry but left groupA itself unresolved. Fix: resolve groupA explicitly. Reproduced twice in 4-player Complex (about 30 min of wall time per hit under load), gone after the fix.
+
+## D328 — Offline split-screen test harness (`GE_MPTEST`) (2026-12-08)
+
+`tools_pc/net/mptest.sh <players> <mp-stage-index> <outdir> [secs]` starts the game under a private Xvfb with `GE_MPTEST=<n>` (`port/src/netplay.c`): after the title settles it sets up an n-player match like the multiplayer menus would (`GE_MPSTAGE` index into `multi_stage_setups`, `GE_MPLEN` length index, `GE_MPSCEN`, `GE_MPWPN`) and feeds scripted pads for every player through the demo-playback path (random walk plus line-of-sight hunting, `GE_MPHUNT=0` for pure random). `GE_MPSKIP=<feed>` jumps the match clock to 400 ticks before the time limit so the results screen can be reached quickly. Screenshots every `SHOTEVERY` seconds. Dev only; none of this is compiled into a behaviour change unless the env var is set.

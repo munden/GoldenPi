@@ -243,6 +243,16 @@ void initWeaponAnimGroups(void)
 
     initResolveAnimGroupTable(D_80030078);
     initResolveAnimGroupTable(D_80030660);
+#ifdef PORT
+    /* D327: on N64 the unterminated crouched_rifle_firing_animation_group1 made the resolver run on
+     * into the table linked right after it (groupA), which firing_animation_groups[1][5] points to.
+     * The port terminates group1 (chr.c) so groupA must be resolved on its own, otherwise the first
+     * crouched rifle shot of a multiplayer puppet read a raw offset as a pointer (SIGSEGV). */
+    {
+        extern struct weapon_firing_animation_table crouched_rifle_firing_animation_groupA[];
+        initResolveAnimGroupTable(crouched_rifle_firing_animation_groupA);
+    }
+#endif
 
     D_80030984 = ANIM_FRAC(ANIM_DATA_walking);
     D_80030988 = ANIM_FRAC(ANIM_DATA_running);

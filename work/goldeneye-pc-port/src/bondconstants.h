@@ -3123,6 +3123,13 @@ enum CCRMLUT
     //Canonical name and style "ai_destroyobj 2 : (def->obj == PROP_ELVIS_SAUCER)\n"
     typedef enum PROP
     {
+#ifdef PORT
+        /* D3 (porting-notes): the N64 toolchain made this enum signed. getPropForHeldItem()
+         * returns -1 for fists/unarmed and the caller tests `prop >= 0`; with an all
+         * non-negative enum GCC makes it unsigned, the test is always true and the
+         * -1 reaches modelLoad(-1) (NULL header, crash on the first multiplayer frame). */
+        PROP__PORT_SIGNED = -1,
+#endif
         PROP_ALARM1,              /* Beta Alarm / Default Multi Weapon                                  */
         PROP_ALARM2,              /* Alarm                                                              */
         PROP_EXPLOSIONBIT,        /* White Pyramid (Explosion Bit)                                      */

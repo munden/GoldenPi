@@ -697,6 +697,17 @@ static const uint8_t* gfx_tex_normalize_source(const uint8_t* addr, uint32_t ext
     return s_c_array_tex_norms.emplace(addr, std::move(buf)).first->second.data();
 }
 
+static inline bool fast3d_ptr_ok_early(const void *p) { uintptr_t v = (uintptr_t)p; return v >= 0x10000 && v < 0x0000800000000000ULL; }
+
+/* Tile line size for the width/height maths of the importers below. A tile whose
+ * SETTILE was never seen (seen in 4-player split screen) has line_size_bytes 0, which
+ * made `size_bytes / line_size_bytes` a SIGFPE; fall back to the loaded block's own line. */
+static inline uint32_t tile_lsb(int tile, const LoadedTexture& lt) {
+    uint32_t v = rdp.texture_tile[tile].line_size_bytes;
+    if (v == 0) v = lt.line_size_bytes;
+    return v ? v : 1;
+}
+
 static void import_texture_rgba16(int tile, const LoadedTexture& loaded_texture, bool gen_mipmaps) {
     const uint8_t* addr = loaded_texture.addr;
     const uint32_t size_bytes = loaded_texture.size_bytes;
@@ -720,8 +731,8 @@ static void import_texture_rgba16(int tile, const LoadedTexture& loaded_texture,
         dest[3] = a ? 255 : 0;
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes / 2;
-    const uint32_t height = size_bytes / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture) / 2;
+    const uint32_t height = size_bytes / tile_lsb(tile, loaded_texture);
 
 #ifdef PORT
     /* D252 diag (temporary): compare the line_size_bytes-derived width/height
@@ -768,8 +779,8 @@ static void import_texture_rgba32(int tile, const LoadedTexture& loaded_texture,
         *dest = PD_BE32(*src);
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes / 2;
-    const uint32_t height = (size_bytes / 2) / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture) / 2;
+    const uint32_t height = (size_bytes / 2) / tile_lsb(tile, loaded_texture);
 	gfx_rapi->upload_texture(tex_upload_buffer, width, height, gen_mipmaps);
     // DumpTexture(loaded_texture.otr_path, addr, width, height);
 }
@@ -799,8 +810,8 @@ static void import_texture_ia4(int tile, const LoadedTexture& loaded_texture, bo
         dest[3] = SCALE_2_8(alpha);
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes * 2;
-    const uint32_t height = size_bytes / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture) * 2;
+    const uint32_t height = size_bytes / tile_lsb(tile, loaded_texture);
 
 	gfx_rapi->upload_texture(tex_upload_buffer, width, height, gen_mipmaps);
     // DumpTexture(loaded_texture.otr_path, rgba32_buf, width, height);
@@ -825,8 +836,8 @@ static void import_texture_ia8(int tile, const LoadedTexture& loaded_texture, bo
         dest[3] = alpha;
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes;
-    const uint32_t height = size_bytes / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture);
+    const uint32_t height = size_bytes / tile_lsb(tile, loaded_texture);
 
 	gfx_rapi->upload_texture(tex_upload_buffer, width, height, gen_mipmaps);
     // DumpTexture(loaded_texture.otr_path, rgba32_buf, width, height);
@@ -851,8 +862,8 @@ static void import_texture_ia16(int tile, const LoadedTexture& loaded_texture, b
         dest[3] = alpha;
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes / 2;
-    const uint32_t height = size_bytes / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture) / 2;
+    const uint32_t height = size_bytes / tile_lsb(tile, loaded_texture);
 
 	gfx_rapi->upload_texture(tex_upload_buffer, width, height, gen_mipmaps);
     // DumpTexture(loaded_texture.otr_path, rgba32_buf, width, height);
@@ -878,8 +889,8 @@ static void import_texture_i4(int tile, const LoadedTexture& loaded_texture, boo
         dest[3] = intensity;
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes * 2;
-    const uint32_t height = size_bytes / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture) * 2;
+    const uint32_t height = size_bytes / tile_lsb(tile, loaded_texture);
 
 	gfx_rapi->upload_texture(tex_upload_buffer, width, height, gen_mipmaps);
     // DumpTexture(loaded_texture.otr_path, rgba32_buf, width, height);
@@ -903,8 +914,8 @@ static void import_texture_i8(int tile, const LoadedTexture& loaded_texture, boo
         dest[3] = intensity;
     }
 
-    const uint32_t width = rdp.texture_tile[tile].line_size_bytes;
-    const uint32_t height = size_bytes / rdp.texture_tile[tile].line_size_bytes;
+    const uint32_t width = tile_lsb(tile, loaded_texture);
+    const uint32_t height = size_bytes / tile_lsb(tile, loaded_texture);
 
 	gfx_rapi->upload_texture(tex_upload_buffer, width, height, gen_mipmaps);
     // DumpTexture(loaded_texture.otr_path, rgba32_buf, width, height);
@@ -956,7 +967,7 @@ static void import_texture_ci4(int tile, const LoadedTexture& loaded_texture, bo
         palette_to_rgba32(palette[idx], tex_upload_buffer +4 * i);
     }
 
-    uint32_t result_line_size = rdp.texture_tile[tile].line_size_bytes;
+    uint32_t result_line_size = tile_lsb(tile, loaded_texture);
     if (metadata->h_byte_scale != 1) {
         result_line_size *= metadata->h_byte_scale;
     }
@@ -982,7 +993,7 @@ static void import_texture_ci8(int tile, const LoadedTexture& loaded_texture, bo
         }
     }
 
-    uint32_t result_line_size = rdp.texture_tile[tile].line_size_bytes;
+    uint32_t result_line_size = tile_lsb(tile, loaded_texture);
     if (metadata->h_byte_scale != 1) {
         result_line_size *= metadata->h_byte_scale;
     }
@@ -1027,8 +1038,8 @@ static void import_texture(int i, int tile, bool importReplacement) {
     if (!loaded_texture.addr) {
         // set up miplevel 0; also acts as a catch-all for when .addr is NULL because my texture loader sucks
         loaded_texture.addr = rdp.texture_to_load.addr;
-        loaded_texture.line_size_bytes = rdp.texture_tile[tile].line_size_bytes;
-        loaded_texture.full_image_line_size_bytes = rdp.texture_tile[tile].line_size_bytes;
+        loaded_texture.line_size_bytes = tile_lsb(tile, loaded_texture);
+        loaded_texture.full_image_line_size_bytes = tile_lsb(tile, loaded_texture);
         loaded_texture.full_size_bytes = loaded_texture.full_image_line_size_bytes * rdp.texture_tile[tile].height;
         loaded_texture.size_bytes = loaded_texture.line_size_bytes * rdp.texture_tile[tile].height;
         if (siz == G_IM_SIZ_32b) {
@@ -1050,7 +1061,7 @@ static void import_texture(int i, int tile, bool importReplacement) {
      * from a correct base image. */
     if (g_fix_mip_textures && rdp.tex_lod &&
         loaded_texture.line_size_bytes == loaded_texture.full_image_line_size_bytes) {
-        const uint32_t row = rdp.texture_tile[tile].line_size_bytes;
+        const uint32_t row = tile_lsb(tile, loaded_texture);
         const uint32_t tile_h =
             ((uint32_t)(rdp.texture_tile[tile].lrt - rdp.texture_tile[tile].ult) >> 2) + 1;
         if (row && tile_h > 1) {
@@ -1069,6 +1080,17 @@ static void import_texture(int i, int tile, bool importReplacement) {
     const RawTexMetadata* metadata = &loaded_texture.raw_tex_metadata;
     const uint8_t* orig_addr = loaded_texture.addr;
     SUPPORT_CHECK(orig_addr);
+    /* D326: a texture source of more than 1 MB cannot be real (TMEM is 4 KB; the biggest port
+     * texture is far below this). 4-player split screen reached here with a garbage extent and
+     * the C-array normalizer read off the end of the mapping (SIGSEGV at 0x100000000). Skip
+     * the import like the D146 wild-pointer guards do. */
+    if (!fast3d_ptr_ok_early(orig_addr) || loaded_texture.size_bytes > 0x100000u || loaded_texture.full_size_bytes > 0x100000u) {
+        static int s_logged = 0;
+        if (s_logged++ < 3)
+            fprintf(stderr, "[D326] texture import skipped: addr=%p size=%u full=%u line=%u\n", (const void*)orig_addr,
+                    loaded_texture.size_bytes, loaded_texture.full_size_bytes, loaded_texture.line_size_bytes);
+        return;
+    }
 
     TextureCacheKey key;
     if (fmt == G_IM_FMT_CI) {
@@ -1134,7 +1156,7 @@ static void import_texture(int i, int tile, bool importReplacement) {
     if (ge_dtex) {
         static int dtexCount = 0;
         if (dtexCount < 64) {
-            const uint32_t row = rdp.texture_tile[tile].line_size_bytes;
+            const uint32_t row = tile_lsb(tile, loaded_texture);
             const uint32_t up_h = row ? (loaded_texture.size_bytes / row) : 0;
             const uint32_t tile_h =
                 ((rdp.texture_tile[tile].lrt - rdp.texture_tile[tile].ult) >> 2) + 1;
@@ -2682,7 +2704,12 @@ static void gfx_calc_and_set_viewport(const Vp_t* viewport) {
     /* Cache the raw (pre window-scale) viewport bounds for the safe-area
      * crop above -- guard against a degenerate/zero-height viewport so a
      * later divide can't ever see one. */
-    if (height > 1.0f) {
+    if (width < (float)SCREEN_WIDTH * 0.9f || height < (float)SCREEN_HEIGHT * 0.6f) {
+        /* split-screen pane (2/4 players): the crop remap would stretch each
+         * pane over the whole window. Back to the passthrough sentinel. */
+        g_gpSafeTop = 0.0f;
+        g_gpSafeHeight = -1.0f;
+    } else if (height > 1.0f) {
         g_gpSafeTop = y;
         g_gpSafeHeight = height;
     }
