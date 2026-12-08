@@ -238,6 +238,10 @@ add_compile_options(
 # under #ifdef PORT (D189). A hardened Linux build would need the whole class
 # swept first — tracked in docs/dev/findings.md.
 add_compile_options(-fno-stack-protector)
+# Online play (docs/online.md) needs every machine to compute bit-identical
+# floats. GCC fuses a*b+c into FMA by default on targets that have it (aarch64
+# always, x86 with -mfma), which changes rounding; forbid that everywhere.
+add_compile_options(-ffp-contract=off)
 # Keep frame pointers: dbghelp's StackWalk64 (crash handler + thread dumps)
 # cannot read DWARF unwind info on MinGW, so the EBP chain is the only way to
 # get a real backtrace of a hung/crashed game thread.

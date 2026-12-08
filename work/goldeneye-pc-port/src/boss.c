@@ -3,6 +3,7 @@
 #ifdef PORT
 #include <stdlib.h>
 #include <stdio.h>
+extern void portNetIdleTick(int atTitle); /* port/src/netplay.c */
 #endif
 #include "bondview.h"
 #include <bondconstants.h>
@@ -530,6 +531,9 @@ void bossMainloop(void)
                             }
                             else
                             {
+#ifdef PORT
+                                portNetIdleTick(g_StageNum == LEVELID_TITLE);
+#endif
                                 waitForNextFrame();
                             }
 

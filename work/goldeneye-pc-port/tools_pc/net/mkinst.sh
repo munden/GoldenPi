@@ -27,3 +27,9 @@ Fullscreen = 0
 Width = $w
 Height = $h
 INI
+cat >> "$dir/data/ge007.ini" <<INI
+[Net]
+Server = ${GE_NETSERVER:-127.0.0.1}
+Port = ${GE_NETPORT:-27007}
+Name = ${GE_NETNAME:-$(basename "$dir" | tr a-z A-Z)}
+INI
