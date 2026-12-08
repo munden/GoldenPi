@@ -171,6 +171,7 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
         { 4, 1, SDL_GL_CONTEXT_PROFILE_CORE          }, // 4.1core: macs only have core profile and this is the latest
         { 3, 2, SDL_GL_CONTEXT_PROFILE_CORE          }, // 3.2core: older macs will only have this at best
         { 3, 0, SDL_GL_CONTEXT_PROFILE_ES            }, // es3: don't really support ES properly, but we can try
+        { 2, 0, SDL_GL_CONTEXT_PROFILE_ES            }, // es2: Raspberry Pi (VideoCore IV / vc4) and other GLES2-only GPUs
         { 2, 1, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY }, // 2.1: absolute last resort, will still require GLSL130 as an extension
     };
 
