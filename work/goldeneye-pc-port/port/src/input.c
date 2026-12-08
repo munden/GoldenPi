@@ -379,6 +379,7 @@ static Uint64 s_lastLookPollCounter = 0;  /* D194(b): monotonic clock, gameplay-
 /* Gamepad tuning -- defaults reproduce the old hardcoded constants exactly. */
 static int padDeadzone    = STICK_DEADZONE;   /* left-stick deadzone, raw 0..32767 */
 static int padTriggerPct  = 23;               /* trigger press point, % of travel (~30*256) */
+static int padBufTrigPt(void) { return padTriggerPct * 327; }
 static int padLookInvertY = 0;                /* 1 = invert right-stick (look) Y */
 
 /* Smoothed mouse delta carried between polls when mouseSmoothing > 0. */
@@ -518,6 +519,68 @@ static void inputOpenPads(void)
     numControllers = 1;
     for (int i = 1; i < MAX_PADS; ++i) if (mask & (1 << i)) numControllers = i + 1;
     SDL_UnlockMutex(padMx);
+}
+
+/* Input buffer. The game reads the pad once per game frame; looking only at
+ * what is held at that moment loses a tap that starts and ends between two
+ * reads (a slow frame is enough) and merges "let go and press again" into one
+ * hold. SDL reports every press as an event, so each one is kept until the
+ * game has seen it: a lost tap is shown held for one read, a second press is
+ * shown as a release for one read and then the press. Triggers count as
+ * buttons once past the press point. Only the game's own read (padBufApply
+ * in the controller read) consumes the buffer. */
+#define PG_BUF_LT 0x10000u
+#define PG_BUF_RT 0x20000u
+static unsigned padBufDown[MAX_PADS], padBufRedo[MAX_PADS], padBufPrev[MAX_PADS];
+static unsigned char padBufTrig[MAX_PADS][2];
+static int padBufTrigPt(void);
+
+static int padBufWatch(void *user, SDL_Event *e)
+{
+    (void)user;
+    if (e->type != SDL_CONTROLLERBUTTONDOWN && e->type != SDL_CONTROLLERAXISMOTION) return 1;
+    SDL_JoystickID id = e->type == SDL_CONTROLLERBUTTONDOWN ? e->cbutton.which : e->caxis.which;
+    int slot = -1;
+    SDL_LockMutex(padMx);
+    for (int i = 0; i < MAX_PADS; i++) {
+        if (pads[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads[i])) == id) { slot = i; break; }
+    }
+    if (slot >= 0 && e->type == SDL_CONTROLLERBUTTONDOWN) {
+        switch (e->cbutton.button) {
+            case SDL_CONTROLLER_BUTTON_A: padBufDown[slot] |= PG_BTN_A; break;
+            case SDL_CONTROLLER_BUTTON_B: padBufDown[slot] |= PG_BTN_B; break;
+            case SDL_CONTROLLER_BUTTON_X: padBufDown[slot] |= PG_BTN_X; break;
+            case SDL_CONTROLLER_BUTTON_Y: padBufDown[slot] |= PG_BTN_Y; break;
+            case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: padBufDown[slot] |= PG_BTN_LB; break;
+            case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: padBufDown[slot] |= PG_BTN_RB; break;
+            case SDL_CONTROLLER_BUTTON_START: padBufDown[slot] |= PG_BTN_START; break;
+            case SDL_CONTROLLER_BUTTON_DPAD_UP: padBufDown[slot] |= PG_BTN_UP; break;
+            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: padBufDown[slot] |= PG_BTN_DOWN; break;
+            case SDL_CONTROLLER_BUTTON_DPAD_LEFT: padBufDown[slot] |= PG_BTN_LEFT; break;
+            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: padBufDown[slot] |= PG_BTN_RIGHT; break;
+            default: break;
+        }
+    } else if (slot >= 0 && (e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) {
+        int k = e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
+        int on = e->caxis.value > padBufTrigPt();
+        if (on && !padBufTrig[slot][k]) padBufDown[slot] |= k ? PG_BUF_RT : PG_BUF_LT;
+        padBufTrig[slot][k] = (unsigned char)on;
+    }
+    SDL_UnlockMutex(padMx);
+    return 1;
+}
+
+/* held: buttons (and PG_BUF_LT/RT) down right now; returns what the game is shown this read. */
+static unsigned padBufApply(int slot, unsigned held)
+{
+    SDL_LockMutex(padMx);
+    unsigned again = padBufDown[slot] & padBufPrev[slot] & ~padBufRedo[slot];
+    unsigned out = (held | padBufDown[slot] | padBufRedo[slot]) & ~again;
+    padBufRedo[slot] = again;
+    padBufDown[slot] = 0;
+    padBufPrev[slot] = out;
+    SDL_UnlockMutex(padMx);
+    return out;
 }
 
 /* Pad state in the pi-games bit layout, for one slot: the real pad ORed with
@@ -710,7 +773,7 @@ static void inputRebuildBinds(void);   /* D214; defined below with keyDown() */
 
 int inputInit(void)
 {
-    if (!padMx) padMx = SDL_CreateMutex();
+    if (!padMx) { padMx = SDL_CreateMutex(); SDL_AddEventWatch(padBufWatch, NULL); }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* before the joystick subsystem starts */
     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
@@ -1321,6 +1384,16 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
         for (int slot = idx; slot <= last; slot++) {
         PadState ps;
         if (!padRead(slot, &ps)) continue;
+        {   /* input buffer: every press reaches the game, see padBufWatch */
+            int tp = padBufTrigPt();
+            unsigned h = ps.held & ~(unsigned)PG_BTN_BACK;
+            if (ps.lt > tp) h |= PG_BUF_LT;
+            if (ps.rt > tp) h |= PG_BUF_RT;
+            h = padBufApply(slot, h);
+            ps.held = (h & 0xFFFFu) | (ps.held & PG_BTN_BACK);
+            ps.lt = (h & PG_BUF_LT) ? (ps.lt > tp ? ps.lt : tp + 1) : 0;
+            ps.rt = (h & PG_BUF_RT) ? (ps.rt > tp ? ps.rt : tp + 1) : 0;
+        }
         const int merged = (slot != idx);
         /* assign an axis value: own slot overrides when nonzero (as before);
          * merged slots only when more deflected */
