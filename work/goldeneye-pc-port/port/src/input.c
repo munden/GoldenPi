@@ -904,6 +904,38 @@ static int actHeld(const Uint8 *ks, int act)
     return 0;
 }
 
+/* Online play (port/src/netplay.c): the pad is shipped to other machines and
+ * replayed there, so nothing on the local input path may write game state.
+ * While locked: no mouse look (hipDirectCompute / aimGepdCompute write the
+ * camera), and no cur_player_set_control_type self-correction on whichever
+ * player happens to be current. The control style the local player wants is
+ * sent to the other machines instead (inputNetControlStyle). */
+static int s_netLock;
+static int s_netSavedMouse, s_netSavedDirect, s_netSavedAbs;
+
+void inputNetLock(int on)
+{
+    if (on && !s_netLock) {
+        s_netSavedMouse = mouseEnabled;
+        s_netSavedDirect = mouseDirectLook;
+        s_netSavedAbs = aimAbsolute;
+        mouseEnabled = 0;
+        mouseDirectLook = 0;
+        aimAbsolute = 0;
+        s_netLock = 1;
+    } else if (!on && s_netLock) {
+        mouseEnabled = s_netSavedMouse;
+        mouseDirectLook = s_netSavedDirect;
+        aimAbsolute = s_netSavedAbs;
+        s_netLock = 0;
+    }
+}
+
+int inputNetControlStyle(void)
+{
+    return naturalPitchMode ? CONTROLLER_CONFIG_SOLITARE_ : CONTROLLER_CONFIG_HONEY_;
+}
+
 /* Fill button mask + stick for controller idx. Returns the 16-bit mask. */
 unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
 {
@@ -913,7 +945,7 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
     /* D194/D238: self-correcting every poll -- cheap (plain field writes,
      * see options.c cur_player_set_control_type), and re-asserts itself if
      * anything else ever calls the setter (menu, save load) in between. */
-    if (idx == 0 && g_CurrentPlayer != NULL) {
+    if (idx == 0 && g_CurrentPlayer != NULL && !s_netLock) {
         int wantSolitare = naturalPitchMode ? CONTROLLER_CONFIG_SOLITARE_ : CONTROLLER_CONFIG_HONEY_;
         if (cur_player_get_control_type() != wantSolitare) {
             cur_player_set_control_type(wantSolitare);

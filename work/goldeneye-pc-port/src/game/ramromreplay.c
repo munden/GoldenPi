@@ -469,6 +469,14 @@ void copy_recorded_ramrom_registers_to_proper_place_ingame(ramromfilestructure *
 // Address 0x7F0C0640 NTSC
 void test_if_recording_demos_this_stage_load(enum LEVELID arg0, enum DIFFICULTY arg1)
 {
+#ifdef PORT
+    /* online match: exchange per-player config, seed the RNG, pin options
+     * and switch the pad source to the lockstep feed (port/src/netplay.c) */
+    {
+        extern void portNetStageLoad(int stage);
+        portNetStageLoad((int)arg0);
+    }
+#endif
     if (g_ramromRecordFlag != 0)
     {
 #ifdef PORT
@@ -603,6 +611,12 @@ void ramromFadeToTitle(void)
 
 void stop_demo_playback(void)
 {
+#ifdef PORT
+    {
+        extern void portNetStageEnd(void);
+        portNetStageEnd();
+    }
+#endif
     if (ramrom_demo_related_6 != 0)
     {
         stop_recording_ramrom();

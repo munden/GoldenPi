@@ -68,6 +68,9 @@ void inputPostWheel(int notches);
 /* Re-enumerate gamepads after a hotplug (SDL_CONTROLLERDEVICEADDED/REMOVED). */
 void inputRescanPads(void);
 void inputRefreshBinds(void);
+/* online play: freeze local mouse look + control-style self-correction */
+void inputNetLock(int on);
+int  inputNetControlStyle(void);
 
 #ifdef __cplusplus
 }

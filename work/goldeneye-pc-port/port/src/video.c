@@ -141,8 +141,11 @@ f32 portFovScale = 1.0f;
  * `lvlGetCurrentStageToLoad() != LEVELID_TITLE` guard -- the front end's
  * fixed-FOV 3D must not be touched. 1.0f/identity at FovScale=100 (default),
  * bit-for-bit no-op. */
+extern int portNetActive(void);   /* online match: video options are pinned */
+
 f32 portScaleFovY(f32 fovy, s32 isTitleScreen)
 {
+    if (portNetActive()) { return fovy; }
     if (!isTitleScreen && portFovScale > 0.4f && portFovScale < 2.01f && portFovScale != 1.0f) {
         fovy *= portFovScale;
         if (fovy > 160.0f) { fovy = 160.0f; }
@@ -180,6 +183,7 @@ f32 portScaleFovY(f32 fovy, s32 isTitleScreen)
 f32 portDrawDistanceMultiplier(void)
 {
     f32 mult;
+    if (portNetActive()) { return 1.0f; }
     if (cfgDrawDistance != 100) {
         mult = (f32)cfgDrawDistance / 100.0f;
     } else if (cfgDrawDistanceAutoFov && portFovScale != 1.0f) {
@@ -210,6 +214,7 @@ f32 portDrawDistanceMultiplier(void)
 f32 portLodDistanceMultiplier(void)
 {
     f32 pct;
+    if (portNetActive()) { return 1.0f; }
     if (cfgLodDistance != 100) {
         pct = (f32)cfgLodDistance;
     } else if (cfgLodDistanceAutoFov && portFovScale != 1.0f) {

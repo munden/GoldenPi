@@ -857,3 +857,51 @@ s32 joyGetContDataIndex(void)
 {
     return (g_ContDataPtr - g_ContData);
 }
+
+
+#ifdef PORT
+/* Online play (port/src/netplay.c, docs/online.md): the lockstep layer feeds
+ * one deterministic pad sample per player per game frame through the same
+ * playback path the demo replay uses. */
+extern int portNetPadGet(int player, s8 *stick_x, s8 *stick_y, u16 *button);
+
+static s32 portNetPlaybackFill(struct contsample *samples, s32 curlast)
+{
+    s32 idx = (curlast + 1) % CONTSAMPLE_LEN;
+    s32 p;
+
+    for (p = 0; p < MAXCONTROLLERS; p++)
+    {
+        s8 sx = 0, sy = 0;
+        u16 b = 0;
+        portNetPadGet(p, &sx, &sy, &b);
+        samples[idx].pads[p].stick_x = sx;
+        samples[idx].pads[p].stick_y = sy;
+        samples[idx].pads[p].button = b;
+        samples[idx].pads[p].errno = 0;
+    }
+    return idx;
+}
+
+void portNetJoyEnable(s32 players)
+{
+    joySetPlaybackFunc(portNetPlaybackFill, players);
+    joySetContDataIndex(1);
+}
+
+void portNetJoyDisable(void)
+{
+    joySetPlaybackFunc(0, -1);
+    joySetContDataIndex(0);
+}
+
+/* Latest polled sample of the local controller 0 (regular data, which keeps
+ * being polled while the playback data is the one the game reads). */
+void portNetPeekLocalPad(s8 *stick_x, s8 *stick_y, u16 *button)
+{
+    struct contsample *smp = &g_ContData[CONTDATA_REGULAR].samples[g_ContData[CONTDATA_REGULAR].nextlast];
+    *stick_x = smp->pads[0].stick_x;
+    *stick_y = smp->pads[0].stick_y;
+    *button = smp->pads[0].button;
+}
+#endif

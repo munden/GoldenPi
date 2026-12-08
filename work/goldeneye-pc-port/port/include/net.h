@@ -63,6 +63,7 @@ typedef struct NetStart {
 
 /* Called from netPump(), in wire order, for INPUT / DROP messages. */
 typedef struct NetMatchSink {
+    void (*onStart)(const NetStart *st);     /* before anything that follows it */
     void (*onInput)(int player, const uint8_t *data, int len);
     void (*onDrop)(int player);
 } NetMatchSink;

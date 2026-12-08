@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 extern void portNetIdleTick(int atTitle); /* port/src/netplay.c */
+extern int portNetActive(void);
+extern void portNetFrame(void);
 #endif
 #include "bondview.h"
 #include <bondconstants.h>
@@ -529,6 +531,14 @@ void bossMainloop(void)
                             {
                                 iterate_ramrom_entries_handle_camera_out();
                             }
+#ifdef PORT
+                            else if (portNetActive())
+                            {
+                                /* online match: lockstep replaces the wall-clock
+                                 * frame counter (port/src/netplay.c) */
+                                portNetFrame();
+                            }
+#endif
                             else
                             {
 #ifdef PORT

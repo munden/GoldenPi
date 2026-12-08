@@ -298,6 +298,7 @@ static void handle(uint8_t type, const uint8_t *p, int len)
             memcpy(N.start.settings, p + 7, sl);
             N.gotStart = 1;
             N.lobby.state = 1;
+            if (N.sink.onStart) N.sink.onStart(&N.start);
         }
         break;
     case S_INPUT:
