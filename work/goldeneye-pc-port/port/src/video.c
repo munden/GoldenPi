@@ -844,6 +844,10 @@ void videoSubmitCommands(Gfx *cmds)
  * the swap is undefined on buffer-exchange drivers (Mesa/WSLg) -> black. */
 static void videoPreSwapCapture(void)
 {
+    /* With a render size active (PG_RENDER_RES) gfx_current_dimensions is the small off-screen size; everything below
+     * draws to / reads the real screen (the back buffer), so it uses the screen size. */
+    uint32_t scrW = 0, scrH = 0;
+    gfx_get_screen_dimensions(&scrW, &scrH);
 #if defined(__aarch64__)
     /* R36S presentation instrumentation is opt-in. It deliberately modifies
      * framebuffer 0 and performs synchronous readback, so it must never run
@@ -864,8 +868,8 @@ static void videoPreSwapCapture(void)
         glGetIntegerv(GL_VIEWPORT, prevVp);
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, (GLsizei)gfx_current_dimensions.width,
-                         (GLsizei)gfx_current_dimensions.height);
+        glViewport(0, 0, (GLsizei)scrW,
+                         (GLsizei)scrH);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         glEnable(GL_SCISSOR_TEST);
@@ -873,9 +877,9 @@ static void videoPreSwapCapture(void)
         /* Red title bar + white bitmap text: unmistakable but still leaves
          * most of the GoldenEye frame visible behind it. */
         glClearColor(0.70f, 0.0f, 0.0f, 1.0f);
-        crashDrawRect(0, 0, (int)gfx_current_dimensions.width, 42,
-                      (int)gfx_current_dimensions.height);
-        crashDrawText(12, 8, 3, (int)gfx_current_dimensions.height,
+        crashDrawRect(0, 0, (int)scrW, 42,
+                      (int)scrH);
+        crashDrawText(12, 8, 3, (int)scrH,
                       "GE007 VIDEO DEBUG");
 
         glDisable(GL_SCISSOR_TEST);
@@ -890,8 +894,8 @@ static void videoPreSwapCapture(void)
     if (frames < 10 || (frames % 300) == 0) {
         enum { SW = 32, SH = 32 };
         unsigned char px[SW * SH * 4];
-        const int w = (int)gfx_current_dimensions.width;
-        const int h = (int)gfx_current_dimensions.height;
+        const int w = (int)scrW;
+        const int h = (int)scrH;
         const int xs[5] = { 0, w - SW, 0, w - SW, (w - SW) / 2 };
         const int ys[5] = { 0, 0, h - SH, h - SH, (h - SH) / 2 };
         unsigned total_nonblack = 0;
@@ -937,8 +941,8 @@ static void videoPreSwapCapture(void)
         GLint prevFbo = 0;
         GLint prevVp[4] = {0, 0, 640, 480};
         char hud[256];
-        const int w = (int)gfx_current_dimensions.width;
-        const int h = (int)gfx_current_dimensions.height;
+        const int w = (int)scrW;
+        const int h = (int)scrH;
 
         damLabFormatOverlay(hud, sizeof(hud));
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
@@ -974,8 +978,15 @@ static void videoPreSwapCapture(void)
             ((int)frames - lo) % step == 0) {
             char path[128];
             snprintf(path, sizeof(path), "ppm/frame_%06d.ppm", (int)frames);
-            gfx_opengl_dump_bound_fbo((uint32_t)gfx_current_dimensions.width,
-                                      (uint32_t)gfx_current_dimensions.height, path);
+            /* GE_PCDUMP_SRC=render: the low-res off-screen render (before scale-up) instead of the final screen */
+            static int dumpRender = -1;
+            if (dumpRender < 0) {
+                const char *src = getenv("GE_PCDUMP_SRC");
+                dumpRender = (src && src[0] == 'r') ? 1 : 0;
+            }
+            if (!(dumpRender && gfx_opengl_dump_render_target(path))) {
+                gfx_opengl_dump_bound_fbo(scrW, scrH, path);
+            }
         }
     }
 
@@ -985,8 +996,7 @@ static void videoPreSwapCapture(void)
         char path[128];
         GE_MKDIR("ppm");
         snprintf(path, sizeof(path), "ppm/shot_%03d.ppm", shotNum++);
-        if (gfx_opengl_dump_bound_fbo((uint32_t)gfx_current_dimensions.width,
-                                      (uint32_t)gfx_current_dimensions.height, path)) {
+        if (gfx_opengl_dump_bound_fbo(scrW, scrH, path)) {
             sysLogPrintf(LOG_INFO, "video: screenshot -> %s "
                          "(view with tools_pc/ppm2bmp.py)", path);
         } else {

@@ -147,6 +147,24 @@ static void gfx_opengl_drain_errors(const char* where) {
     }
 }
 
+/* Render size: low-resolution off-screen target + scale-up (see gfx_opengl_set_render_size below). */
+struct GlOffscreen {
+    bool active;            /* the scene is being drawn into fbo this frame */
+    bool failed;            /* creation failed once: stay native */
+    bool filter_nearest;
+    GLuint fbo, tex, depth, prog, vbo, vao;
+    GLint u_tex;
+    uint32_t w, h;          /* render target size */
+    uint32_t sw, sh;        /* screen size */
+    bool fill;
+    GLenum depth_fmt;
+};
+static GlOffscreen gl_off;
+/* GL name of the framebuffer the renderer calls "the screen" (fb 0). */
+static inline GLuint gl_screen_fbo(void) {
+    return gl_off.active ? gl_off.fbo : 0;
+}
+
 static struct GfxClipParameters gfx_opengl_get_clip_parameters(void) {
     return { false, framebuffers[current_framebuffer].invert_y };
 }
@@ -1250,7 +1268,9 @@ static void gfx_opengl_set_depth_range(float znear, float zfar) {
     }
 }
 
+static int gl_last_vp[4] = {-1, 0, 0, 0};   /* shadow of the renderer's viewport, restored after the scale-up pass */
 static void gfx_opengl_set_viewport(int x, int y, int width, int height) {
+    gl_last_vp[0] = x; gl_last_vp[1] = y; gl_last_vp[2] = width; gl_last_vp[3] = height;
     glViewport(x, y, width, height);
 }
 
@@ -1585,7 +1605,7 @@ extern "C" bool gfx_opengl_pcdump_enabled(void) {
     return cached != 0;
 }
 
-extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const char* path) {
+static bool gfx_opengl_dump_fbo(GLuint fbo, uint32_t width, uint32_t height, const char* path) {
     size_t n = (size_t)width * height * 3;
     uint8_t* pixels = (uint8_t*)malloc(n);
     if (!pixels) return false;
@@ -1595,8 +1615,8 @@ extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const
     if (gl_es) {
         /* ES: only RGBA/UNSIGNED_BYTE is guaranteed readable; no glReadBuffer.
          * The default framebuffer is the current read target. */
-        if (gl_es2) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (gl_es2 || fbo != 0) {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         } else {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             glReadBuffer(GL_BACK);
@@ -1611,9 +1631,12 @@ extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const
         }
         free(rgba);
     } else {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glReadBuffer(GL_BACK);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        if (fbo == 0) {
+            glReadBuffer(GL_BACK);
+        }
         glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     }
     {
         GLenum e = glGetError();
@@ -1634,6 +1657,344 @@ extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const
     fclose(f);
     free(pixels);
     return true;
+}
+
+extern "C" bool gfx_opengl_dump_bound_fbo(uint32_t width, uint32_t height, const char* path) {
+    return gfx_opengl_dump_fbo(0, width, height, path);
+}
+
+extern "C" bool gfx_opengl_dump_render_target(const char* path) {
+    if (!gl_off.fbo || !gl_off.w) {
+        return false;
+    }
+    /* the target keeps its contents until the next frame's begin_scene */
+    bool ok = gfx_opengl_dump_fbo(gl_off.fbo, gl_off.w, gl_off.h, path);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------------------------------------------
+ * Render size: draw the scene at a low resolution into an off-screen target, then scale it up to the screen with
+ * one textured full-screen triangle (ES 2.0 has no glBlitFramebuffer). The scene's colour target is an RGBA
+ * texture (unsized format, CLAMP_TO_EDGE, no mipmaps: legal for NPOT in core ES 2.0); the depth buffer is a
+ * renderbuffer, 24-bit with GL_OES_depth24 (always on desktop / ES3), else 16-bit.
+ * gfx_pc.cpp decides the sizes (PG_RENDER_RES) and calls set_render_size / begin_scene / end_scene.
+ * The scale-up runs after the last draw of a frame, so only the state the renderer's redundant-state filter
+ * assumes is saved and restored (see gfx_opengl_end_scene).
+ * ------------------------------------------------------------------------------------------------------------ */
+
+/* Picture capture for the pi-games web remote (port/src/pigames.c; weak, so this tree builds and runs without it). */
+extern "C" int pgRemoteTakeFrameRequest(void) __attribute__((weak));
+extern "C" int pgRemoteWriteFrameBMP(const unsigned char* pixels, int w, int h, int bytes_per_pixel, int flip_y,
+                                     int out_w) __attribute__((weak));
+
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+
+static GLuint gl_compile_simple(GLenum type, const char* src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512] = {0};
+        glGetShaderInfoLog(sh, sizeof(log) - 1, NULL, log);
+        sysLogPrintf(LOG_ERROR, "GL: render-size shader compile failed: %s", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+/* the scale-up program and its one-triangle VBO (plus a private VAO on core/ES3) */
+static bool gl_off_init_scaler(void) {
+    if (gl_off.prog) {
+        return true;
+    }
+    char vs[512], fs[768];
+    const bool in_out = !gl_legacy;     /* GLSL 130+/300 es: in/out/texture(); 100/120: attribute/varying/texture2D */
+    snprintf(vs, sizeof(vs), "#version %s\n%s vec2 aPos;\n%s vec2 vUV;\n"
+             "void main() { vUV = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n",
+             gl_glsl_version_str, in_out ? "in" : "attribute", in_out ? "out" : "varying");
+    snprintf(fs, sizeof(fs), "#version %s\n%s%s vec2 vUV;\nuniform sampler2D uTex;\n%s"
+             "void main() { %s = vec4(%s(uTex, vUV).rgb, 1.0); }\n",
+             gl_glsl_version_str,
+             gl_es ? "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n" : "",
+             in_out ? "in" : "varying", in_out ? "out vec4 fragColor;\n" : "", in_out ? "fragColor" : "gl_FragColor",
+             in_out ? "texture" : "texture2D");
+    GLuint v = gl_compile_simple(GL_VERTEX_SHADER, vs);
+    GLuint f = v ? gl_compile_simple(GL_FRAGMENT_SHADER, fs) : 0;
+    if (!v || !f) {
+        return false;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, v);
+    glAttachShader(prog, f);
+    glBindAttribLocation(prog, 0, "aPos");
+    glLinkProgram(prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512] = {0};
+        glGetProgramInfoLog(prog, sizeof(log) - 1, NULL, log);
+        sysLogPrintf(LOG_ERROR, "GL: render-size shader link failed: %s", log);
+        glDeleteProgram(prog);
+        return false;
+    }
+    gl_off.u_tex = glGetUniformLocation(prog, "uTex");
+    static const float tri[6] = { -1.f, -1.f, 3.f, -1.f, -1.f, 3.f };   /* one triangle that covers the screen */
+    if (opengl_vao) {
+        glGenVertexArrays(1, &gl_off.vao);
+        glBindVertexArray(gl_off.vao);
+    }
+    glGenBuffers(1, &gl_off.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, gl_off.vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STATIC_DRAW);
+    if (opengl_vao) {
+        /* core/ES3: the attribute state lives in our own VAO */
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+        glBindVertexArray(opengl_vao);
+    }
+    /* ES 2.0 (no VAO): attribute arrays are global state, so none is touched here; end_scene sets them per frame */
+    glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+    gl_off.prog = prog;
+    return true;
+}
+
+static void gl_off_release(void) {
+    if (gl_off.fbo) { glDeleteFramebuffers(1, &gl_off.fbo); gl_off.fbo = 0; }
+    if (gl_off.tex) { glDeleteTextures(1, &gl_off.tex); gl_off.tex = 0; }
+    if (gl_off.depth) { glDeleteRenderbuffers(1, &gl_off.depth); gl_off.depth = 0; }
+    gl_off.w = gl_off.h = 0;
+}
+
+/* (re)create the colour texture + depth renderbuffer + FBO at w x h; texture unit state is left as found */
+static bool gl_off_create(uint32_t w, uint32_t h) {
+    gl_off_release();
+    GLint act = 0, tex0 = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+
+    const GLint filter = gl_off.filter_nearest ? GL_NEAREST : GL_LINEAR;
+    glGenTextures(1, &gl_off.tex);
+    glBindTexture(GL_TEXTURE_2D, gl_off.tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex0);
+    glActiveTexture((GLenum)act);
+
+    glGenFramebuffers(1, &gl_off.fbo);
+    glGenRenderbuffers(1, &gl_off.depth);
+    bool ok = false;
+    const bool want24 = !gl_es2 || has_gl_ext("GL_OES_depth24");
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+        if (attempt == 1 && !want24) {
+            break;      /* 16-bit was already tried */
+        }
+        gl_off.depth_fmt = (attempt == 0 && want24) ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16;
+        glBindRenderbuffer(GL_RENDERBUFFER, gl_off.depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, gl_off.depth_fmt, w, h);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, gl_off.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl_off.tex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gl_off.depth);
+        ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (!ok) {
+            sysLogPrintf(LOG_WARNING, "GL: render-size FBO incomplete with %d-bit depth",
+                         gl_off.depth_fmt == GL_DEPTH_COMPONENT24 ? 24 : 16);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!ok) {
+        gl_off_release();
+        return false;
+    }
+    gl_off.w = w;
+    gl_off.h = h;
+    const bool d24 = gl_off.depth_fmt == GL_DEPTH_COMPONENT24;
+    sysLogPrintf(LOG_NOTE, "GL: render target %ux%u RGBA texture + %d-bit depth renderbuffer%s", w, h, d24 ? 24 : 16,
+                 gl_es2 ? (d24 ? " (GL_OES_depth24)" : " (GL_OES_depth24 not available)") : "");
+    return true;
+}
+
+static void gl_off_fail(const char* why) {
+    sysLogPrintf(LOG_WARNING, "GL: render size: %s; drawing at native size", why);
+    gl_off.failed = true;
+    gl_off.active = false;
+}
+
+static bool gfx_opengl_set_render_size(uint32_t rw, uint32_t rh, uint32_t sw, uint32_t sh, bool fill, bool nearest) {
+    gl_off.sw = sw;     /* always told, also when native (the web-remote capture reads the back buffer at this size) */
+    gl_off.sh = sh;
+    if (rw == 0 || rh == 0 || gl_off.failed) {
+        gl_off.active = false;
+        return false;
+    }
+    if (!glGenFramebuffers || !glGenRenderbuffers || !glFramebufferTexture2D || !glCheckFramebufferStatus) {
+        gl_off_fail("no framebuffer objects");
+        return false;
+    }
+    GLint maxrb = 0;
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &maxrb);
+    const int maxtex = gfx_opengl_get_max_texture_size();
+    const int lim = (maxrb > 0 && maxrb < maxtex) ? maxrb : maxtex;
+    if ((int)rw > lim || (int)rh > lim) {
+        gl_off_fail("size exceeds the GPU's texture/renderbuffer limit");
+        return false;
+    }
+    if (!gl_off_init_scaler()) {
+        gl_off_fail("scale-up shader unavailable");
+        return false;
+    }
+    if (gl_off.w != rw || gl_off.h != rh) {
+        gl_off.filter_nearest = nearest;
+        if (!gl_off_create(rw, rh)) {
+            gl_off_fail("could not create the render target");
+            return false;
+        }
+    } else if (gl_off.filter_nearest != nearest) {
+        gl_off.filter_nearest = nearest;
+        GLint act = 0, tex0 = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+        glBindTexture(GL_TEXTURE_2D, gl_off.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, nearest ? GL_NEAREST : GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, nearest ? GL_NEAREST : GL_LINEAR);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)tex0);
+        glActiveTexture((GLenum)act);
+    }
+    gl_off.fill = fill;
+    gl_off.active = true;
+    return true;
+}
+
+static void gfx_opengl_begin_scene(void) {
+    if (gl_off.active) {
+        glBindFramebuffer(GL_FRAMEBUFFER, gl_off.fbo);
+    }
+}
+
+/* web-remote picture: read the finished scene (off-screen target, or the back buffer when native) */
+static void gl_capture_frame(void) {
+    static unsigned char* buf = NULL;
+    static size_t cap = 0;
+    if (!pgRemoteTakeFrameRequest || !pgRemoteWriteFrameBMP) {
+        return;
+    }
+    const int out_w = pgRemoteTakeFrameRequest();
+    if (out_w <= 0) {
+        return;
+    }
+    uint32_t w, h;
+    if (gl_off.active) {
+        w = gl_off.w;
+        h = gl_off.h;
+        glBindFramebuffer(GL_FRAMEBUFFER, gl_off.fbo);
+    } else {
+        w = gl_off.sw;
+        h = gl_off.sh;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    if (w == 0 || h == 0) {
+        return;
+    }
+    const size_t need = (size_t)w * h * 4;
+    if (need > cap) {
+        free(buf);
+        buf = (unsigned char*)malloc(need);
+        cap = buf ? need : 0;
+        if (!buf) {
+            return;
+        }
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+    pgRemoteWriteFrameBMP(buf, (int)w, (int)h, 4, 1 /* glReadPixels rows are bottom-up */, out_w);
+}
+
+static void gfx_opengl_end_scene(void) {
+    gl_capture_frame();
+    if (!gl_off.active) {
+        return;
+    }
+
+    /* --- save what the main renderer's cached state assumes (it filters redundant state changes) --- */
+    const GLboolean s_scissor = glIsEnabled(GL_SCISSOR_TEST), s_depth = glIsEnabled(GL_DEPTH_TEST),
+                    s_blend = glIsEnabled(GL_BLEND), s_cull = glIsEnabled(GL_CULL_FACE);
+    GLint act = 0, tex0 = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+    struct ShaderProgram* prg = gl_current_prg;
+    if (!opengl_vao && prg) {
+        /* no VAO (ES 2.0): attribute arrays are global; the scene's must not stay enabled around our draw */
+        for (int i = 0; i < prg->num_attribs; i++) {
+            if (prg->attrib_locations[i] >= 0) {
+                glDisableVertexAttribArray(prg->attrib_locations[i]);
+            }
+        }
+    }
+
+    /* --- scale-up into the window --- */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    int x = 0, y = 0, fw = (int)gl_off.sw, fh = (int)gl_off.sh;
+    if (!gl_off.fill) {     /* keep the shape: as large as fits, centred */
+        if ((long)gl_off.w * gl_off.sh >= (long)gl_off.h * gl_off.sw) {
+            fh = (int)((long)gl_off.sw * gl_off.h / gl_off.w);
+        } else {
+            fw = (int)((long)gl_off.sh * gl_off.w / gl_off.h);
+        }
+        x = ((int)gl_off.sw - fw) / 2;
+        y = ((int)gl_off.sh - fh) / 2;
+    }
+    /* clear first: clean bars, and on a tile-based GPU (vc4) no load of last frame's pixels */
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(x, y, fw, fh);
+    glUseProgram(gl_off.prog);
+    glUniform1i(gl_off.u_tex, 0);
+    glBindTexture(GL_TEXTURE_2D, gl_off.tex);
+    if (opengl_vao) {
+        glBindVertexArray(gl_off.vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(opengl_vao);
+    } else {
+        glBindBuffer(GL_ARRAY_BUFFER, gl_off.vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisableVertexAttribArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+    }
+
+    /* --- restore --- */
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex0);
+    glActiveTexture((GLenum)act);
+    glUseProgram(prg ? prg->opengl_program_id : 0);
+    if (!opengl_vao && prg) {
+        gfx_opengl_vertex_array_set_attribs(prg);   /* re-enable + re-point at opengl_vbo (bound above) */
+    }
+    if (gl_last_vp[0] >= 0) {
+        glViewport(gl_last_vp[0], gl_last_vp[1], gl_last_vp[2], gl_last_vp[3]);
+    }
+    if (s_scissor) glEnable(GL_SCISSOR_TEST);
+    if (s_depth) glEnable(GL_DEPTH_TEST);
+    if (s_blend) glEnable(GL_BLEND);
+    if (s_cull) glEnable(GL_CULL_FACE);
 }
 
 static void gfx_opengl_finish_render(void) {
@@ -1754,7 +2115,7 @@ bool gfx_opengl_start_draw_to_framebuffer(int fb_id, float noise_scale) {
          * framebuffer (GL name 0), not framebuffers[0].fbo (a generated but
          * attachment-less FBO -> incomplete -> nothing renders on a strict
          * GL implementation like Mesa/llvmpipe). */
-        glBindFramebuffer(GL_FRAMEBUFFER, fb_id == 0 ? 0 : fb.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb_id == 0 ? gl_screen_fbo() : fb.fbo);
         current_framebuffer = fb_id;
         return true;
     } else {
@@ -1792,7 +2153,7 @@ void gfx_opengl_resolve_msaa_color_buffer(int fb_id_target, int fb_id_source) {
     glDisable(GL_SCISSOR_TEST);
     /* fb_id 0 is the window: GL name 0, not framebuffers[0].fbo (see
      * gfx_opengl_start_draw_to_framebuffer). */
-    GLuint dst_fbo = fb_id_target == 0 ? 0 : fb_dst.fbo;
+    GLuint dst_fbo = fb_id_target == 0 ? gl_screen_fbo() : fb_dst.fbo;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_src.fbo);
     if (gl_es && fb_src.msaa_level > 1 && dst_fbo == 0) {
         /* GLES forbids a multisample blit between different formats, and the
@@ -1821,7 +2182,7 @@ void gfx_opengl_resolve_msaa_color_buffer(int fb_id_target, int fb_id_source) {
     glBlitFramebuffer(0, 0, fb_src.width, fb_src.height, 0, 0, fb_dst.width, fb_dst.height, GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
     /* current_framebuffer is an fb_id, not a GL name. */
-    glBindFramebuffer(GL_FRAMEBUFFER, current_framebuffer == 0 ? 0 : framebuffers[current_framebuffer].fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, current_framebuffer == 0 ? gl_screen_fbo() : framebuffers[current_framebuffer].fbo);
     glEnable(GL_SCISSOR_TEST);
 }
 
@@ -1876,8 +2237,9 @@ void gfx_opengl_copy_framebuffer(int fb_dst, int fb_src, int left, int top, bool
 
     glDisable(GL_SCISSOR_TEST);
 
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
+    /* with a render size active, "the screen" (fb 0) is the off-screen target */
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (fb_src == 0 && gl_off.active) ? gl_off.fbo : src.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (fb_dst == 0 && gl_off.active) ? gl_off.fbo : dst.fbo);
 
     if (flip_y) {
         // flip the dst rect to mirror the image vertically
@@ -1893,7 +2255,7 @@ void gfx_opengl_copy_framebuffer(int fb_dst, int fb_src, int left, int top, bool
 
     glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffers[current_framebuffer].fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, (current_framebuffer == 0 && gl_off.active) ? gl_off.fbo : framebuffers[current_framebuffer].fbo);
 
     glReadBuffer(GL_BACK);
 
@@ -1958,5 +2320,8 @@ struct GfxRenderingAPI gfx_opengl_api = {
     gfx_opengl_get_texture_filter,
     gfx_opengl_set_mipmap_filter,
     gfx_opengl_set_anisotropy_level,
-    gfx_opengl_get_max_anisotropy_level
+    gfx_opengl_get_max_anisotropy_level,
+    gfx_opengl_set_render_size,
+    gfx_opengl_begin_scene,
+    gfx_opengl_end_scene
 };

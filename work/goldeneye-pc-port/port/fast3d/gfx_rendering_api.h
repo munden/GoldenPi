@@ -56,6 +56,14 @@ struct GfxRenderingAPI {
     void (*set_mipmap_filter)(enum MipmapFilteringMode mode);
 	void (*set_anisotropy_level)(int);
 	int (*get_max_anisotropy_level)(void);
+    /* Render size (low-resolution off-screen render + scale-up). Optional: may be NULL.
+     * set_render_size: rw == 0 -> draw straight to the screen (off-screen target released from use).
+     *   Otherwise the scene is drawn into an rw x rh target and end_scene() scales it onto the sw x sh
+     *   screen: fill -> stretched over the whole screen, else aspect-preserving, centred, black bars.
+     *   Returns true when the off-screen target is in use (false: unsupported, draw natively). */
+    bool (*set_render_size)(uint32_t rw, uint32_t rh, uint32_t sw, uint32_t sh, bool fill, bool nearest);
+    void (*begin_scene)(void);  /* after start_frame: bind the render target */
+    void (*end_scene)(void);    /* scene complete: web-remote picture capture, then scale-up into the screen */
 };
 
 #endif

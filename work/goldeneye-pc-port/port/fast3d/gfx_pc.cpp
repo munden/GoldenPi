@@ -3675,6 +3675,79 @@ extern "C" void gfx_get_dimensions(uint32_t* width, uint32_t* height, int32_t* p
     gfx_wapi->get_dimensions(width, height, posX, posY);
 }
 
+/* ---- Render size (PG_RENDER_RES / GE_RENDER_RES, PG_RENDER_FILTER / GE_RENDER_FILTER) ----
+ *   unset          draw straight to the screen at its own size
+ *   "240" ...      that many lines, as wide as the screen's shape needs (fills the screen); >= screen height: native
+ *   "320x240" ...  exactly that size (the game frames the scene for that shape); scaled up as far as it fits, centred,
+ *                  black bars. The same size as the screen: native.
+ * While it is on, gfx_current_window_dimensions / gfx_current_dimensions are the render size, so every piece of
+ * viewport/scissor/aspect maths below works in render pixels. The real screen size is gfx_screen_dimensions. */
+static struct {
+    int mode;                  /* 0 off, 1 lines, 2 exact size */
+    int lines, w, h;
+    bool nearest;
+    bool announced;
+    int last_w, last_h, last_sw, last_sh;
+} render_cfg;
+static struct GfxDimensions gfx_screen_dimensions;   /* real drawable size */
+
+static const char* gfx_env2(const char* a, const char* b) {
+    const char* e = getenv(a);
+    if (e && *e) return e;
+    e = getenv(b);
+    return (e && *e) ? e : nullptr;
+}
+
+static void gfx_render_cfg_parse(void) {
+    render_cfg = {};
+    const char* e = gfx_env2("PG_RENDER_RES", "GE_RENDER_RES");
+    const char* f = gfx_env2("PG_RENDER_FILTER", "GE_RENDER_FILTER");
+    render_cfg.nearest = f && (f[0] == 'n' || f[0] == 'N');
+    if (!e) return;
+    int w = 0, h = 0;
+    char c = 0;
+    if (sscanf(e, "%dx%d%c", &w, &h, &c) == 2 || sscanf(e, "%dX%d%c", &w, &h, &c) == 2) {
+        if (w >= 64 && h >= 64 && w <= 4096 && h <= 4096) {
+            render_cfg.mode = 2; render_cfg.w = w; render_cfg.h = h;
+        } else {
+            sysLogPrintf(LOG_WARNING, "F3D: render size '%s' is not sane (64..4096 each way); ignored", e);
+        }
+    } else if (sscanf(e, "%d%c", &h, &c) == 1) {
+        if (h >= 64 && h <= 4096) {
+            render_cfg.mode = 1; render_cfg.lines = h;
+        } else if (h != 0) {
+            sysLogPrintf(LOG_WARNING, "F3D: render size '%s' is not sane (64..4096 lines); ignored", e);
+        }
+    } else {
+        sysLogPrintf(LOG_WARNING, "F3D: render size '%s' not understood (use lines, e.g. 240, or WxH, e.g. 320x240); ignored", e);
+    }
+}
+
+/* the size to render at for a sw x sh screen: false = native. The width of a lines mode is even, as the reference
+ * (sm64pi) does it; the tiny aspect difference to the screen is absorbed by the stretch. */
+static bool gfx_render_size_for(uint32_t sw, uint32_t sh, uint32_t* rw, uint32_t* rh, bool* fill) {
+    if (render_cfg.mode == 1) {
+        if ((uint32_t)render_cfg.lines >= sh) return false;
+        *rh = render_cfg.lines;
+        *rw = (uint32_t)(((long)sw * render_cfg.lines / sh + 1) & ~1L);
+        *fill = true;
+        return *rw >= 2;
+    }
+    if (render_cfg.mode == 2) {
+        if ((uint32_t)render_cfg.w == sw && (uint32_t)render_cfg.h == sh) return false;
+        *rw = render_cfg.w;
+        *rh = render_cfg.h;
+        *fill = false;
+        return true;
+    }
+    return false;
+}
+
+extern "C" void gfx_get_screen_dimensions(uint32_t* w, uint32_t* h) {
+    if (w) *w = gfx_screen_dimensions.width;
+    if (h) *h = gfx_screen_dimensions.height;
+}
+
 extern "C" void gfx_init(const GfxInitSettings *settings) {
     gfx_wapi = settings->wapi;
     gfx_rapi = settings->rapi;
@@ -3686,6 +3759,7 @@ extern "C" void gfx_init(const GfxInitSettings *settings) {
     gfx_current_game_window_viewport.height = gfx_current_dimensions.height = settings->window_settings.height;
     game_framebuffer = gfx_rapi->create_framebuffer();
     game_framebuffer_msaa_resolved = gfx_rapi->create_framebuffer();
+    gfx_render_cfg_parse();
 
     if (gfx_msaa_level > 1 && !gfx_framebuffers_enabled) {
         sysLogPrintf(LOG_WARNING, "F3D: MSAA set to %d, but framebuffers are not available; disabling", gfx_msaa_level);
@@ -3728,6 +3802,41 @@ extern "C" void gfx_start_frame(void) {
     }
 
     gfx_current_window_dimensions.aspect_ratio = (float)gfx_current_window_dimensions.width / gfx_current_window_dimensions.height;
+    gfx_screen_dimensions = gfx_current_window_dimensions;
+
+    if (gfx_rapi->set_render_size) {
+        uint32_t rw = 0, rh = 0;
+        bool fill = true;
+        bool want = render_cfg.mode != 0 && gfx_render_size_for(gfx_screen_dimensions.width, gfx_screen_dimensions.height, &rw, &rh, &fill);
+        if (!want) rw = rh = 0;
+        const bool on = gfx_rapi->set_render_size(rw, rh, gfx_screen_dimensions.width, gfx_screen_dimensions.height, fill,
+                                                  render_cfg.nearest);
+        if (render_cfg.mode != 0 && (!render_cfg.announced || render_cfg.last_w != (int)rw || render_cfg.last_h != (int)rh ||
+                                      render_cfg.last_sw != (int)gfx_screen_dimensions.width ||
+                                      render_cfg.last_sh != (int)gfx_screen_dimensions.height)) {
+            render_cfg.announced = true;
+            render_cfg.last_w = rw; render_cfg.last_h = rh;
+            render_cfg.last_sw = gfx_screen_dimensions.width; render_cfg.last_sh = gfx_screen_dimensions.height;
+            if (on) {
+                sysLogPrintf(LOG_NOTE, "F3D: render size %ux%u -> %ux%u screen (%s, %s)", rw, rh, gfx_screen_dimensions.width,
+                             gfx_screen_dimensions.height, fill ? "fills the screen" : "keeps its shape, centred, black bars",
+                             render_cfg.nearest ? "nearest" : "linear");
+            } else {
+                sysLogPrintf(LOG_NOTE, "F3D: render size off for the %ux%u screen (native, no off-screen target)",
+                             gfx_screen_dimensions.width, gfx_screen_dimensions.height);
+            }
+        }
+        if (on) {
+            gfx_current_window_dimensions.width = rw;
+            gfx_current_window_dimensions.height = rh;
+            gfx_current_window_dimensions.aspect_ratio = (float)rw / rh;
+            if (gfx_msaa_level > 1) {
+                /* MSAA resolves with glBlitFramebuffer into the screen; not combined with the off-screen target */
+                sysLogPrintf(LOG_WARNING, "F3D: MSAA %u disabled while a render size is in use", gfx_msaa_level);
+                gfx_msaa_level = 1;
+            }
+        }
+    }
 
     gfx_current_dimensions = gfx_current_window_dimensions;
 
@@ -3810,6 +3919,7 @@ extern "C" void gfx_run(Gfx* commands) {
                                             gfx_current_window_dimensions.height, 1, false, true, true,
                                             !game_renders_to_framebuffer);
     gfx_rapi->start_frame();
+    if (gfx_rapi->begin_scene) gfx_rapi->begin_scene();
     gfx_rapi->start_draw_to_framebuffer(game_renders_to_framebuffer ? game_framebuffer : 0,
                                         (float)gfx_current_dimensions.height / SCREEN_HEIGHT);
     gfx_rapi->clear_framebuffer(true, false);
@@ -3845,6 +3955,7 @@ extern "C" void gfx_run(Gfx* commands) {
         }
     }
 
+    if (gfx_rapi->end_scene) gfx_rapi->end_scene();   /* web-remote capture, then scale-up to the screen */
     gfx_rapi->end_frame();
     gfx_wapi->swap_buffers_begin();
 }

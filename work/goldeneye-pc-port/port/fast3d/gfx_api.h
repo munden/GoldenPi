@@ -55,6 +55,9 @@ void gfx_set_safe_area_crop(int on);       /* crop the N64 TV-overscan safe-area
  * crop above -- for inverting a window mouse click into logical 2D UI space
  * (see port/src/optionsoverlay.c, D316). */
 void gfx_get_ui_screen_rect(int32_t *outX, int32_t *outY, int32_t *outW, int32_t *outH);
+/* Real drawable (screen) size in pixels. With a render size active (PG_RENDER_RES) gfx_current_dimensions /
+ * gfx_current_window_dimensions are the smaller off-screen render size; this is what is actually shown. */
+void gfx_get_screen_dimensions(uint32_t *w, uint32_t *h);
 void gfx_texture_cache_clear(void);
 void gfx_texture_cache_delete(const uint8_t *orig_addr);
 void gfx_texture_cache_delete_range(const uint8_t *start, const uint8_t *end);
