@@ -9,7 +9,7 @@
  *      * Start + Back held for 2 s on any controller,
  *      * the `q` command from the web remote.
  *    pigamesPoll() reports it; port/src/video.c then takes its normal
- *    clean-quit path (exit(0)).
+ *    clean-quit path (portQuit(0), which _exit()s).
  *  - Web remote (only when PG_REMOTE=1): private pipe /dev/shm/pg-remote-<uid>/in
  *    (virtual controllers, finger positions, `s W` picture requests, `q`),
  *    an `info` file ("goldeneye\n"), and `frame.bmp`. Both files are removed

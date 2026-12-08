@@ -82,9 +82,11 @@ Wrapper: `GL_VERSION=2.0es tools_pi/run-qemu.sh`. Without it the port tries
 logs GL_VERSION / GLSL version.
 
 Note: Mesa gives an ES **3.2** context for a "2.0es" request. To get a real
-ES 2.0 context on llvmpipe also set `MESA_GLES_VERSION_OVERRIDE=2.0`. Today the
-port then aborts: `Could not load OpenGL 2.1` (gfx_opengl.cpp), and it hardcodes
-`#version 300 es` shaders for any ES context.
+ES 2.0 context on llvmpipe also set `MESA_GLES_VERSION_OVERRIDE=2.0`. The port
+supports that: it detects a strict ES 2.0 context (`gl_es2`), generates GLSL ES
+1.00 shaders, limits attributes / varyings to the ES 2.0 minimums; it has no
+framebuffer-effect path (draws straight to the default framebuffer). Other contexts use
+`#version 300 es` (ES 3) or the desktop GLSL versions.
 
 ## Render size (low-resolution render + scale-up)
 
