@@ -29,6 +29,7 @@
 #include "video.h"
 #include "damlab.h"
 #include "input.h"
+#include "pigames.h"
 #include "optionsoverlay.h"
 #include "../include/crash.h"
 
@@ -717,6 +718,9 @@ static void videoDrawCrashScreen(const CrashScreenInfo *ci)
 }
 #endif
 
+/* main.c: run exit work, then _exit() (see there for why not exit()). */
+extern void portQuit(int code);
+
 void videoPumpEvents(void)
 {
     if (!initDone) {
@@ -750,7 +754,7 @@ void videoPumpEvents(void)
         switch (ev.type) {
         case SDL_QUIT:
             sysLogPrintf(LOG_INFO, "video: quit requested");
-            exit(0);
+            portQuit(0);
             break;
         case SDL_KEYDOWN:
             /* D145: bare ESC used to exit(0). On the front-end / debrief
@@ -761,7 +765,7 @@ void videoPumpEvents(void)
              * Alt+F4 only. */
             if ((ev.key.keysym.sym == SDLK_F4) && (ev.key.keysym.mod & KMOD_ALT)) {
                 sysLogPrintf(LOG_INFO, "video: Alt+F4 -> quit");
-                exit(0);
+                portQuit(0);
             } else if ((ev.key.keysym.sym == SDLK_RETURN) && (ev.key.keysym.mod & KMOD_ALT) && !ev.key.repeat) {
                 if (wmAPI && wmAPI->set_fullscreen && wmAPI->get_fullscreen_state) {
                     wmAPI->set_fullscreen(!wmAPI->get_fullscreen_state());
@@ -804,7 +808,7 @@ void videoPumpEvents(void)
         case SDL_WINDOWEVENT:
             if (ev.window.event == SDL_WINDOWEVENT_CLOSE) {
                 sysLogPrintf(LOG_INFO, "video: window closed");
-                exit(0);
+                portQuit(0);
             } else if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                 gfx_sdl_update_cached_size();
             } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
@@ -816,6 +820,13 @@ void videoPumpEvents(void)
         default:
             break;
         }
+    }
+
+    /* pi-games menu: web-remote pipe, touch-corner / Start+Back / `q` leave.
+     * Same clean-quit path as SDL_QUIT above (exit code 0). */
+    if (pigamesPoll()) {
+        sysLogPrintf(LOG_INFO, "video: quit requested (pi-games)");
+        portQuit(0);
     }
 
     /* Refresh the window title with the live FPS about once a second. */

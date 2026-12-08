@@ -17,6 +17,9 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <PR/ultratypes.h>
 #include <PR/os.h>
@@ -30,6 +33,7 @@
 #include "video.h"
 #include "audio.h"
 #include "input.h"
+#include "pigames.h"
 #include "mixer.h"
 #include "crash.h"
 #include "thread_config.h"
@@ -85,6 +89,24 @@ static void portAtExit(void)
      * abort(), which does not run atexit handlers. */
     videoSaveWindowState();
     configSave();
+}
+
+/* Clean quit from the host thread (video.c). Runs the same exit work as
+ * atexit would, then leaves with _exit(): the game, scheduler, audio and
+ * render threads are still running here, and exit() would run libc/C++
+ * static destructors under them -- that raced and gave intermittent
+ * SIGSEGV / "corrupted double-linked list" instead of exit code 0 (the
+ * pi-games menu needs 0). */
+void portQuit(int code)
+{
+    portAtExit();
+    pigamesShutdown();
+    fflush(NULL);
+#ifdef _WIN32
+    exit(code);
+#else
+    _exit(code);
+#endif
 }
 
 int main(int argc, char **argv)
@@ -190,6 +212,9 @@ int main(int argc, char **argv)
     /* 2b. Reserve the N64-DRAM region: s32-safe view @ 0x70000000 (cfb_16,
      *     mempools) + KSEG0 mirror @ 0x80000000 (see port/src/dram.c). */
     dramReserve();
+
+    /* pi-games menu integration (leave gestures, web remote when PG_REMOTE=1). */
+    pigamesInit();
 
     /* 3. Video / audio / input. */
     if (videoInit() != 0) {

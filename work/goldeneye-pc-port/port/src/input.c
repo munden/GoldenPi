@@ -80,6 +80,7 @@
 #include "config.h"
 #include "input.h"
 #include "optionsoverlay.h"
+#include "pigames.h"
 /* D194 absolute aim: read-only access to the live camera (struct player).
  * Game header pulled in through the same shim path every other compiled game
  * file uses; we only READ vv_theta/vv_verta/speedtheta/speedverta/aspect. */
@@ -275,7 +276,8 @@ static int connectedMask   = 0x1;   /* controller 0 always present */
 
 static SDL_GameController *pads[MAX_PADS];
 static int padShoulderPrev[MAX_PADS];   /* LB/RB edge state for weapon cycling */
-static int padSelectPrev = 0;           /* Select (BACK) edge: overlay toggle */
+static int padSelectPrev[MAX_PADS];     /* Select (BACK) edge per slot: overlay toggle */
+static SDL_mutex *padMx;                /* guards pads[] vs. rescans (recursive) */
 
 static int mouseEnabled   = 1;
 static int mouseGrabbed    = 1;     /* released while the window is unfocused */
@@ -416,35 +418,172 @@ static int    lastMenuMouseX = -1, lastMenuMouseY = -1;  /* WI-2: last abs curso
 
 /* ------------------------------------------------------------------------ */
 
+/* ---- pi-games: every connected pad plays, hot-plugged, ~1 s rescan ------ */
+
+static SDL_JoystickID rejectedIds[16];
+#define pgAbs(v) ((v) < 0 ? -(v) : (v))
+static int            rejectedN, rejectedPos;
+static SDL_atomic_t   rescanReq;
+
+static int nameHas(const char *h, const char *n)
+{
+    size_t l = strlen(n);
+    for (; *h; h++) if (!SDL_strncasecmp(h, n, l)) return 1;
+    return 0;
+}
+
+/* A joystick SDL has no mapping for: the common Linux layouts, by button
+ * count (same rule as pi-games' sdk/pg_padinfo.c and sm64pi's generic_map). */
+static int padGenericMap(int idx, const char *name)
+{
+    SDL_Joystick *js = SDL_JoystickOpen(idx);
+    if (!js) return 0;
+    int ax = SDL_JoystickNumAxes(js), bt = SDL_JoystickNumButtons(js), ht = SDL_JoystickNumHats(js);
+    Uint16 vendor = SDL_JoystickGetVendor(js);
+    SDL_JoystickClose(js);
+    if (ax < 2 || bt < 4) return 0;
+    char guid[33], nm[48], map[640];
+    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(idx), guid, sizeof guid);
+    size_t k = 0;
+    for (const char *p = name; *p && k + 1 < sizeof nm; p++) nm[k++] = (*p == ',' || (unsigned char)*p < 32) ? ' ' : *p;
+    nm[k] = 0;
+    int n = snprintf(map, sizeof map, "%s,%s,platform:%s", guid, nm, SDL_GetPlatform());
+#define ADD(str) n += snprintf(map + n, sizeof map - (size_t)n, "%s", str)
+    if (bt >= 15) {
+        ADD(",a:b0,b:b1,x:b3,y:b4,leftshoulder:b6,rightshoulder:b7,back:b10,start:b11,guide:b12,leftstick:b13,rightstick:b14");
+        if (ax >= 6 && vendor == 0x054c) ADD(",leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4");
+        else if (ax >= 6) ADD(",leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5");
+        else { ADD(",leftx:a0,lefty:a1,lefttrigger:b8,righttrigger:b9"); if (ax >= 4) ADD(",rightx:a2,righty:a3"); }
+    } else {
+        ADD(",a:b0,b:b1,x:b2,y:b3");
+        if (bt >= 6) ADD(",leftshoulder:b4,rightshoulder:b5");
+        if (bt >= 8) ADD(",back:b6,start:b7");
+        if (bt >= 9) ADD(",guide:b8");
+        if (bt >= 11) ADD(",leftstick:b9,rightstick:b10");
+        ADD(",leftx:a0,lefty:a1");
+        if (ax >= 6) ADD(",lefttrigger:a2,rightx:a3,righty:a4,righttrigger:a5");
+        else if (ax >= 4) ADD(",rightx:a2,righty:a3");
+    }
+    if (ht >= 1) ADD(",dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2");
+    ADD(",");
+#undef ADD
+    if (SDL_GameControllerAddMapping(map) < 0) return 0;
+    sysLogPrintf(LOG_NOTE, "input: '%s' is not in SDL's controller database: generic mapping (%d axes, %d buttons, %d hats)",
+                 name, ax, bt, ht);
+    return SDL_IsGameController(idx) == SDL_TRUE;
+}
+
+/* Close pads that went away, open every new acceptable one into the first free
+ * slot (slots never shift, so a player keeps their pad). Game thread / init. */
 static void inputOpenPads(void)
 {
-    connectedMask = 0x1;
-    int n = SDL_NumJoysticks();
-    for (int i = 0; i < n && i < MAX_PADS; ++i) {
-        if (!SDL_IsGameController(i)) {
-            continue;
-        }
-        if (pads[i]) {
-            continue;
-        }
-        pads[i] = SDL_GameControllerOpen(i);
-        if (pads[i]) {
-            connectedMask |= (1 << i);
-            sysLogPrintf(LOG_NOTE, "input: opened gamepad %d '%s' as controller %d",
-                         i, SDL_GameControllerName(pads[i]), i);
-        }
-    }
+    SDL_LockMutex(padMx);
     for (int i = 0; i < MAX_PADS; ++i) {
-        if (pads[i]) {
-            connectedMask |= (1 << i);
+        if (pads[i] && !SDL_GameControllerGetAttached(pads[i])) {
+            sysLogPrintf(LOG_NOTE, "input: controller %d disconnected", i);
+            SDL_GameControllerClose(pads[i]);
+            pads[i] = NULL;
         }
     }
+    int n = SDL_NumJoysticks();
+    for (int idx = 0; idx < n; ++idx) {
+        SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(idx);
+        int known = id < 0;
+        for (int i = 0; i < MAX_PADS && !known; ++i)
+            if (pads[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads[i])) == id) known = 1;
+        for (int i = 0; i < rejectedN && !known; ++i)
+            if (rejectedIds[i] == id) known = 1;
+        if (known) continue;
+        const char *nm = SDL_JoystickNameForIndex(idx);
+        char name[64];
+        snprintf(name, sizeof name, "%s", nm && nm[0] ? nm : "Controller");
+        /* the touch frame / sensors can show up as joysticks: never pads */
+        int bad = nameHas(name, "touch") || nameHas(name, "motion sensor") || nameHas(name, "accelerometer") ||
+                  nameHas(name, "gyro") || nameHas(name, "digitizer");
+        int slot = -1;
+        for (int i = 0; i < MAX_PADS; ++i) if (!pads[i]) { slot = i; break; }
+        if (!bad && slot < 0) break;                      /* all four slots busy: retry later */
+        if (bad || (!SDL_IsGameController(idx) && !padGenericMap(idx, name)) ||
+            !(pads[slot] = SDL_GameControllerOpen(idx))) {
+            rejectedIds[rejectedPos++ % 16] = id;   /* ring: remember the last 16 refused instances */
+            if (rejectedN < 16) rejectedN++;
+            continue;
+        }
+        sysLogPrintf(LOG_NOTE, "input: opened gamepad '%s' as controller %d", name, slot);
+    }
+    int mask = 0x1;                                       /* keyboard/mouse: controller 0 always present */
+    for (int i = 0; i < MAX_PADS; ++i) if (pads[i]) mask |= 1 << i;
+    mask |= pigamesRemoteMask();                          /* web-remote virtual pads occupy their slot */
+    connectedMask = mask;
     numControllers = 1;
-    for (int i = 1; i < MAX_PADS; ++i) {
-        if (connectedMask & (1 << i)) {
-            numControllers = i + 1;
-        }
+    for (int i = 1; i < MAX_PADS; ++i) if (mask & (1 << i)) numControllers = i + 1;
+    SDL_UnlockMutex(padMx);
+}
+
+/* Pad state in the pi-games bit layout, for one slot: the real pad ORed with
+ * the web-remote virtual pad of the same slot. */
+typedef struct { unsigned held; int lx, ly, rx, ry, lt, rt; } PadState;
+
+static int padRead(int slot, PadState *ps)
+{
+    int have = 0;
+    memset(ps, 0, sizeof *ps);
+    SDL_LockMutex(padMx);
+    SDL_GameController *g = pads[slot];
+    if (g) {
+        static const struct { SDL_GameControllerButton b; unsigned bit; } map[] = {
+            { SDL_CONTROLLER_BUTTON_A, PG_BTN_A }, { SDL_CONTROLLER_BUTTON_B, PG_BTN_B },
+            { SDL_CONTROLLER_BUTTON_X, PG_BTN_X }, { SDL_CONTROLLER_BUTTON_Y, PG_BTN_Y },
+            { SDL_CONTROLLER_BUTTON_LEFTSHOULDER, PG_BTN_LB }, { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, PG_BTN_RB },
+            { SDL_CONTROLLER_BUTTON_BACK, PG_BTN_BACK }, { SDL_CONTROLLER_BUTTON_START, PG_BTN_START },
+            { SDL_CONTROLLER_BUTTON_DPAD_UP, PG_BTN_UP }, { SDL_CONTROLLER_BUTTON_DPAD_DOWN, PG_BTN_DOWN },
+            { SDL_CONTROLLER_BUTTON_DPAD_LEFT, PG_BTN_LEFT }, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, PG_BTN_RIGHT },
+        };
+        for (size_t k = 0; k < sizeof map / sizeof map[0]; k++)
+            if (SDL_GameControllerGetButton(g, map[k].b)) ps->held |= map[k].bit;
+        ps->lx = SDL_GameControllerGetAxis(g, SDL_CONTROLLER_AXIS_LEFTX);
+        ps->ly = SDL_GameControllerGetAxis(g, SDL_CONTROLLER_AXIS_LEFTY);
+        ps->rx = SDL_GameControllerGetAxis(g, SDL_CONTROLLER_AXIS_RIGHTX);
+        ps->ry = SDL_GameControllerGetAxis(g, SDL_CONTROLLER_AXIS_RIGHTY);
+        ps->lt = SDL_GameControllerGetAxis(g, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+        ps->rt = SDL_GameControllerGetAxis(g, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+        have = 1;
     }
+    SDL_UnlockMutex(padMx);
+    PgRemotePad rp;
+    if (pigamesRemotePad(slot, &rp)) {
+        int v[6];
+        for (int k = 0; k < 6; k++) v[k] = (int)(rp.ax[k] * 32767.0f);
+        ps->held |= rp.held;
+        #define BIGGER(a, b) (pgAbs(b) > pgAbs(a) ? (b) : (a))
+        ps->lx = BIGGER(ps->lx, v[0]); ps->ly = BIGGER(ps->ly, v[1]);
+        ps->rx = BIGGER(ps->rx, v[2]); ps->ry = BIGGER(ps->ry, v[3]);
+        #undef BIGGER
+        if (v[4] > ps->lt) ps->lt = v[4];
+        if (v[5] > ps->rt) ps->rt = v[5];
+        have = 1;
+    }
+    return have;
+}
+
+/* "Every connected controller plays". Solo (no stage, or a stage with fewer
+ * than two players): controller 0 also takes input from pads 1-3, so a second
+ * pad is never dead. In a multi-player stage each pad stays on its own slot. */
+extern s32 getPlayerCount(void);
+static int padsMergeIntoFirst(void)
+{
+    if (current_menu != GE_MENU_RUN_STAGE && current_menu != GE_MENU_INVALID) return 1;   /* front end */
+    return getPlayerCount() <= 1;
+}
+
+/* Back-button rising edge on this slot (toggles the F10 overlay), but not
+ * while Start is also down: Start+Back is the 2 s leave gesture. */
+static int padBackEdge(int slot, const PadState *ps)
+{
+    int now = (ps->held & PG_BTN_BACK) && !(ps->held & PG_BTN_START);
+    int edge = now && !padSelectPrev[slot];
+    padSelectPrev[slot] = (ps->held & PG_BTN_BACK) ? 1 : 0;
+    return edge;
 }
 
 /* ------------------------------------------------------------------------
@@ -571,6 +710,8 @@ static void inputRebuildBinds(void);   /* D214; defined below with keyDown() */
 
 int inputInit(void)
 {
+    if (!padMx) padMx = SDL_CreateMutex();
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* before the joystick subsystem starts */
     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
             sysLogPrintf(LOG_WARNING, "input: SDL_INIT_GAMECONTROLLER failed: %s",
@@ -578,6 +719,10 @@ int inputInit(void)
         }
     }
 
+    {
+        const char *mp = getenv("SDL_GAMECONTROLLERCONFIG_FILE");   /* pi-games' controller db */
+        if (mp && *mp) SDL_GameControllerAddMappingsFromFile(mp);
+    }
     for (int i = 0; i < MAX_PADS; ++i) {
         pads[i] = NULL;
     }
@@ -611,12 +756,14 @@ int inputInit(void)
 
 void inputDestroy(void)
 {
+    SDL_LockMutex(padMx);
     for (int i = 0; i < MAX_PADS; ++i) {
         if (pads[i]) {
             SDL_GameControllerClose(pads[i]);
             pads[i] = NULL;
         }
     }
+    SDL_UnlockMutex(padMx);
     if (SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
         SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
     }
@@ -627,6 +774,25 @@ void inputDestroy(void)
 void inputUpdate(void)
 {
     SDL_GameControllerUpdate();
+
+    /* Hotplug: rescan about once a second (and when an SDL device event asked
+     * for it) -- on this thread, so pads[] is only ever closed by its user.
+     * The remote's virtual pads also feed connectedMask, so refresh it too. */
+    {
+        static Uint32 nextScan;
+        Uint32 now = SDL_GetTicks();
+        if (SDL_AtomicSet(&rescanReq, 0) || (Sint32)(now - nextScan) >= 0) {
+            nextScan = now + 1000;
+            inputOpenPads();
+        }
+        /* Start+Back on any controller (real or remote): the host pump times 2 s. */
+        int leave = 0;
+        for (int i = 0; i < MAX_PADS; ++i) {
+            PadState ps;
+            if (padRead(i, &ps) && (ps.held & (PG_BTN_START | PG_BTN_BACK)) == (PG_BTN_START | PG_BTN_BACK)) leave = 1;
+        }
+        pigamesNotePadLeaveHeld(leave);
+    }
 
     if (!mouseEnabled || !mouseGrabbed) {
         return;
@@ -768,10 +934,12 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
         /* Select closes the overlay. padSelectPrev is tracked on this path
          * and the open path below alike, so a button held across the
          * transition cannot immediately re-toggle it. */
-        int selNow = pads[0] ? SDL_GameControllerGetButton(pads[0],
-                                                           SDL_CONTROLLER_BUTTON_BACK) : 0;
-        if (selNow && !padSelectPrev) optionsOverlayToggle();
-        padSelectPrev = selNow;
+        int toggle = 0;
+        for (int s = 0; s < MAX_PADS; s++) {
+            PadState ps;
+            if (padRead(s, &ps) && padBackEdge(s, &ps)) toggle = 1;
+        }
+        if (toggle) optionsOverlayToggle();
         optionsOverlayHandleInput();
         if (stick_x) *stick_x = 0;
         if (stick_y) *stick_y = 0;
@@ -1112,13 +1280,20 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
         mouseDY = 0.0;
     }
 
-    /* ---- gamepad ---- */
-    SDL_GameController *pad = pads[idx];
-    if (pad) {
-        int lx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
-        int ly = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
-        int rx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
-        int ry = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
+    /* ---- gamepads ----
+     * Slot `idx`'s own pad (real and/or web-remote). In solo play / the front
+     * end controller 0 also takes pads 1-3 (merged: buttons ORed, the larger
+     * stick deflection wins), so every connected pad plays. */
+    {
+        const int last = (idx == 0 && padsMergeIntoFirst()) ? MAX_PADS - 1 : idx;
+        for (int slot = idx; slot <= last; slot++) {
+        PadState ps;
+        if (!padRead(slot, &ps)) continue;
+        const int merged = (slot != idx);
+        /* assign an axis value: own slot overrides when nonzero (as before);
+         * merged slots only when more deflected */
+#define SETAX(v, cur) do { int _v = (v); if (_v && (!merged || pgAbs(_v) > pgAbs(cur))) (cur) = _v; } while (0)
+        int lx = ps.lx, ly = ps.ly, rx = ps.rx, ry = ps.ry;
 
         /* D282: front-end menus (main menu, file select, mission-select map)
          * share this same stick_x/stick_y channel with in-game look/movement.
@@ -1134,10 +1309,8 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
                            current_menu != GE_MENU_INVALID);
 
         if (padMenuMode) {
-            int px = scaleAxis(lx);
-            int py = -scaleAxis(ly);       /* SDL up = negative -> N64 up = positive */
-            if (px) sx = px;
-            if (py) sy = py;
+            SETAX(scaleAxis(lx), sx);
+            SETAX(-scaleAxis(ly), sy);     /* SDL up = negative -> N64 up = positive */
         } else if (naturalPitchMode) {
             /* D194/D238: SOLITARE swaps stick roles -- left stick becomes
              * digital-step movement (same analog-for-movement tradeoff as
@@ -1152,13 +1325,11 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
             int rxs = scaleAxis(rx);
             int rys = -scaleAxis(ry);   /* SDL up = negative -> N64 up = positive */
             if (padLookInvertY) rys = -rys;
-            if (rxs) sx = rxs;
-            if (rys) sy = rys;
+            SETAX(rxs, sx);
+            SETAX(rys, sy);
         } else {
-            int px = scaleAxis(lx);
-            int py = -scaleAxis(ly);       /* SDL up = negative -> N64 up = positive */
-            if (px) sx = px;
-            if (py) sy = py;
+            SETAX(scaleAxis(lx), sx);
+            SETAX(-scaleAxis(ly), sy);     /* SDL up = negative -> N64 up = positive */
 
             if (padLookInvertY) ry = -ry;
             if (rx >  RSTICK_THRESHOLD) button |= GE_CONT_F;
@@ -1166,12 +1337,11 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
             if (ry >  RSTICK_THRESHOLD) button |= GE_CONT_D;
             if (ry < -RSTICK_THRESHOLD) button |= GE_CONT_E;
         }
+#undef SETAX
 
         int trigPt = padTriggerPct * 327;   /* % of the 0..32767 trigger travel */
-        if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > trigPt)
-            button |= GE_CONT_G;
-        if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > trigPt)
-            button |= GE_CONT_R;
+        if (ps.rt > trigPt) button |= GE_CONT_G;
+        if (ps.lt > trigPt) button |= GE_CONT_R;
 
         /* Modern dual-stick layout (Xbox re-release style; the Steam Deck
          * target). A/X = action/use/reload (the game's context-sensitive A
@@ -1180,16 +1350,12 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
          * (backward -- bondview2.c weaponForwardOffset/weaponBackOffset, the
          * same trick the mouse wheel uses above); emit for exactly one poll
          * so holding RB cannot latch invButtons and block firing. */
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) ||
-            SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_X))
-            button |= GE_CONT_A;
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) ||
-            SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_Y))
-            button |= GE_CONT_B;
+        if (ps.held & (PG_BTN_A | PG_BTN_X)) button |= GE_CONT_A;
+        if (ps.held & (PG_BTN_B | PG_BTN_Y)) button |= GE_CONT_B;
         {
-            int lbNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-            int rbNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-            int *prev = &padShoulderPrev[idx];
+            int lbNow = (ps.held & PG_BTN_LB) != 0;
+            int rbNow = (ps.held & PG_BTN_RB) != 0;
+            int *prev = &padShoulderPrev[slot];
             /* Track edge state in menus too: a shoulder held across the
              * menu->game transition must not fire a cycle on entry. */
             if (!padMenuMode) {
@@ -1198,24 +1364,17 @@ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
             }
             *prev = (rbNow ? 1 : 0) | (lbNow ? 2 : 0);
         }
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START))
-            button |= GE_CONT_START;
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_UP))
-            button |= GE_CONT_UP;
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN))
-            button |= GE_CONT_DOWN;
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT))
-            button |= GE_CONT_LEFT;
-        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))
-            button |= GE_CONT_RIGHT;
+        if (ps.held & PG_BTN_START) button |= GE_CONT_START;
+        if (ps.held & PG_BTN_UP)    button |= GE_CONT_UP;
+        if (ps.held & PG_BTN_DOWN)  button |= GE_CONT_DOWN;
+        if (ps.held & PG_BTN_LEFT)  button |= GE_CONT_LEFT;
+        if (ps.held & PG_BTN_RIGHT) button |= GE_CONT_RIGHT;
 
         /* Select (BACK) opens the F10 options overlay -- the gamepad
          * equivalent of the F10 key for controller-only machines (Steam
-         * Deck). The game never reads BACK, so nothing is withheld. */
-        {
-            int selNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK);
-            if (selNow && !padSelectPrev) optionsOverlayToggle();
-            padSelectPrev = selNow;
+         * Deck). The game never reads BACK, so nothing is withheld.
+         * (Not while Start is down: Start+Back held 2 s leaves the game.) */
+        if (padBackEdge(slot, &ps)) optionsOverlayToggle();
         }
     }
 
@@ -1319,14 +1478,39 @@ int inputReleaseCapture(void)
  * closes and the early-return no longer fires. */
 int inputPadButton(int idx, SDL_GameControllerButton b)
 {
-    if (idx < 0 || idx >= MAX_PADS || !pads[idx]) return 0;
-    return SDL_GameControllerGetButton(pads[idx], b);
+    static const struct { SDL_GameControllerButton b; unsigned bit; } map[] = {
+        { SDL_CONTROLLER_BUTTON_A, PG_BTN_A }, { SDL_CONTROLLER_BUTTON_B, PG_BTN_B },
+        { SDL_CONTROLLER_BUTTON_X, PG_BTN_X }, { SDL_CONTROLLER_BUTTON_Y, PG_BTN_Y },
+        { SDL_CONTROLLER_BUTTON_LEFTSHOULDER, PG_BTN_LB }, { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, PG_BTN_RB },
+        { SDL_CONTROLLER_BUTTON_BACK, PG_BTN_BACK }, { SDL_CONTROLLER_BUTTON_START, PG_BTN_START },
+        { SDL_CONTROLLER_BUTTON_DPAD_UP, PG_BTN_UP }, { SDL_CONTROLLER_BUTTON_DPAD_DOWN, PG_BTN_DOWN },
+        { SDL_CONTROLLER_BUTTON_DPAD_LEFT, PG_BTN_LEFT }, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, PG_BTN_RIGHT },
+    };
+    if (idx < 0 || idx >= MAX_PADS) return 0;
+    const int last = (idx == 0 && padsMergeIntoFirst()) ? MAX_PADS - 1 : idx;
+    for (int s = idx; s <= last; s++) {
+        PadState ps;
+        if (!padRead(s, &ps)) continue;
+        for (size_t k = 0; k < sizeof map / sizeof map[0]; k++)
+            if (map[k].b == b && (ps.held & map[k].bit)) return 1;
+    }
+    return 0;
 }
 
 short inputPadAxis(int idx, SDL_GameControllerAxis a)
 {
-    if (idx < 0 || idx >= MAX_PADS || !pads[idx]) return 0;
-    return SDL_GameControllerGetAxis(pads[idx], a);
+    if (idx < 0 || idx >= MAX_PADS) return 0;
+    const int last = (idx == 0 && padsMergeIntoFirst()) ? MAX_PADS - 1 : idx;
+    int best = 0;
+    for (int s = idx; s <= last; s++) {
+        PadState ps;
+        if (!padRead(s, &ps)) continue;
+        int v = a == SDL_CONTROLLER_AXIS_LEFTX ? ps.lx : a == SDL_CONTROLLER_AXIS_LEFTY ? ps.ly :
+                a == SDL_CONTROLLER_AXIS_RIGHTX ? ps.rx : a == SDL_CONTROLLER_AXIS_RIGHTY ? ps.ry :
+                a == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? ps.lt : ps.rt;
+        if (pgAbs(v) > pgAbs(best)) best = v;
+    }
+    return (short)best;
 }
 
 void inputSuspendForOverlay(void)
@@ -1357,15 +1541,9 @@ void inputPostWheel(int notches)
  * play -- it just won't appear as a separate controller channel. */
 void inputRescanPads(void)
 {
-    for (int i = 0; i < MAX_PADS; ++i) {
-        if (pads[i]) {
-            SDL_GameControllerClose(pads[i]);
-            pads[i] = NULL;
-        }
-    }
-    inputOpenPads();
-    sysLogPrintf(LOG_NOTE, "input: rescanned pads (mask=0x%x, %d controller(s))",
-                 connectedMask, numControllers);
+    /* Host-thread callable: just ask; inputUpdate() (game thread) does the
+     * work, so pads[] is never closed under a reader. */
+    SDL_AtomicSet(&rescanReq, 1);
 }
 
 int inputConnectedMask(void)

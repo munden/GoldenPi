@@ -125,3 +125,16 @@ Try it under qemu (true ES 2.0 context, 16:9 screen):
 GEOM=1280x720x24 GL_VERSION=2.0es MESA_GLES_VERSION_OVERRIDE=2.0 PG_RENDER_RES=240 \
   PG_RENDER_FILTER=nearest tools_pi/run-qemu.sh --debug-gl -level_33   # window size: [Window] Width/Height in data/ge007.ini
 ```
+
+## pi-games menu integration
+
+`port/src/pigames.c` (always on): leave the game with exit code 0 by holding
+both top touch corners (outer 12% x top 20%) for 2 s, Start+Back on any
+controller for 2 s, or `q` from the web remote. With `PG_REMOTE=1` it also
+serves the web-remote pipe `/dev/shm/pg-remote-<uid>/in` and writes `info`
+(`goldeneye`); `info` and `frame.bmp` are removed at exit. The renderer
+supplies the picture: poll `pgRemoteTakeFrameRequest()` on the render thread
+and answer with `pgRemoteWriteFrameBMP()` (see `port/include/pigames.h`).
+Controllers: every pad is opened (hot-plug, ~1 s rescan, generic mapping for
+unmapped joysticks, touch/sensor devices ignored); in solo play and the front
+end pads 1-3 are merged into player 1.
