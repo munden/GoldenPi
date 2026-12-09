@@ -2839,6 +2839,11 @@ void init_menu06_modeselect(void)
 }
 
 
+#ifdef PORT
+static s32 s_modeOnlineHi = 0;   /* cursor is on the ONLINE row of the mode select */
+static s32 s_goOnline = 0;
+#endif
+
 void update_menu06_modesel(void) 
 {
     return;
@@ -2876,6 +2881,10 @@ void interface_menu06_modesel(void)
     set_item_visibility_in_objinstance(walletinst[0], SW_EYESONLY, 1);
     tab_prev_highlight = FALSE;
     mission_difficulty_highlighted = DIFFICULTY_MULTI;
+#ifdef PORT
+    s_modeOnlineHi = FALSE;
+    s_goOnline = FALSE;
+#endif
     if (frontCheckCursorOnPreviousTab())
     {
         tab_prev_highlight = TRUE;
@@ -2885,7 +2894,22 @@ void interface_menu06_modesel(void)
             sndPlaySfx(g_musicSfxBufferPtr, DOOR_METAL_CLOSE2_SFX, 0);
         }
     }
+#ifdef PORT
+    else if (275.0f <= cursor_v_pos && (!is_cheat_menu_available || cursor_v_pos < 307.0f))
+    {
+        /* ONLINE row (port): third row, the cheat row moves down one */
+        mission_difficulty_highlighted = DIFFICULTY_00;
+        s_modeOnlineHi = TRUE;
+        if (joyGetButtonsPressedThisFrame(PLAYER_1, START_BUTTON|Z_TRIG|A_BUTTON))
+        {
+            s_goOnline = TRUE;
+            sndPlaySfx(g_musicSfxBufferPtr, DOOR_METAL_CLOSE_SFX, 0);
+        }
+    }
+    else if ((is_cheat_menu_available) && (307.0f <= cursor_v_pos))
+#else
     else if ((is_cheat_menu_available) && (275.0f <= cursor_v_pos))
+#endif
     {
         mission_difficulty_highlighted = DIFFICULTY_00;
         if (joyGetButtonsPressedThisFrame(PLAYER_1, START_BUTTON|Z_TRIG|A_BUTTON))
@@ -2925,6 +2949,14 @@ void interface_menu06_modesel(void)
         set_cursor_to_stage_solo(0);
         return;
     }
+#ifdef PORT
+    if (s_goOnline)
+    {
+        s_goOnline = FALSE;
+        frontChangeMenu(MENU_ONLINE, FALSE);
+        return;
+    }
+#endif
     if (gamemode == GAMEMODE_MULTI)
     {
         frontChangeMenu(MENU_MP_OPTIONS, FALSE);
@@ -3064,20 +3096,46 @@ Gfx* constructor_menu06_modesel(Gfx* DL)
     }
     DL = frontPrintText(DL, &x, &y, textstring, ptrFontZurichBoldChars, ptrFontZurichBold, text_color, viGetX(), viGetY(), 0, 0);
 
+#ifdef PORT
+    x = 0x96;
+    y = 0x11C;
+    DL = frontPrintText(DL, &x, &y, "3.\n", ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
+    textMeasure(&x2, &y2, "ONLINE", ptrFontZurichBoldChars, ptrFontZurichBold, 0);
+    x = 0xAA;
+    y = 0x11C;
+    if (s_modeOnlineHi)
+    {
+        DL = microcode_constructor_related_to_menus(DL, 0x94, 0x11A, y2 + 0xAF, 0x12A, 0x32);
+    }
+    DL = frontPrintText(DL, &x, &y, "ONLINE", ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
+#endif
     if (is_cheat_menu_available != 0)
     {
+#ifdef PORT
+        #define CHEAT_ROW_Y 0x13C
+#else
+        #define CHEAT_ROW_Y 0x11C
+#endif
         x = 0x96;
-        y = 0x11C;
+        y = CHEAT_ROW_Y;
+#ifdef PORT
+        DL = frontPrintText(DL, &x, &y, "4.\n", ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
+#else
         DL = frontPrintText(DL, &x, &y, "3.\n", ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
+#endif
         textstring = langGet(getStringID(LTITLE, TITLE_STR_31_CHEATOPTIONS));
 
         textMeasure(&x2, &y2, textstring, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
         x = 0xAA;
-        y = 0x11C;
+        y = CHEAT_ROW_Y;
+#ifdef PORT
+        if (mission_difficulty_highlighted == 2 && !s_modeOnlineHi)
+#else
         if (mission_difficulty_highlighted == 2)
+#endif
         {
-            DL = microcode_constructor_related_to_menus(DL, 0x94, 0x11A, y2 + 0xAF, 0x12A, 0x32);
+            DL = microcode_constructor_related_to_menus(DL, 0x94, CHEAT_ROW_Y - 2, y2 + 0xAF, CHEAT_ROW_Y + 14, 0x32);
         }
         DL = frontPrintText(DL, &x, &y, textstring, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
     }
@@ -8567,6 +8625,134 @@ Gfx * constructor_menu19_spectrum(Gfx * DL)
 #endif
 
 
+#ifdef PORT
+//********************************************************************************************************
+// ONLINE (port): lobby screens. State machine in port/src/netmenu.c.
+//********************************************************************************************************
+#include "netmenu.h"
+
+/* names for the lobby settings (kind: 0 level, 1 length, 2 weapons, 3 mode, 4 character) */
+const char *portFrontLabel(int kind, int idx)
+{
+    switch (kind)
+    {
+    case 0:
+        if (idx < 0 || idx > 6) idx = 1;
+        return (const char *)langGet(multi_stage_setups[idx].folder_text_preset);
+    case 1:
+        if (idx < 0 || idx > 6) idx = 2;
+        return (const char *)langGet(multi_game_lengths[idx].text_preset);
+    case 2:
+    {
+        s32 keep = getMPWeaponSet();
+        const char *t;
+        if (idx < 0 || idx > 13) idx = 0;
+        setMPWeaponSet(idx);
+        t = (const char *)langGet(*(getPtrMPWeaponSetTextID()));
+        setMPWeaponSet(keep);
+        return t;
+    }
+    case 3:
+        if (idx < 0 || idx > 7) idx = 0;
+        return (const char *)langGet(mp_player_counts[idx].stage);
+    default:
+        if (idx < 0 || idx > 7) idx = 0;
+        return (const char *)langGet(mp_chr_setup[idx].text_preset);
+    }
+}
+
+/* dev: GE_NETMENU jumps straight to the lobby screens (netplay.c) */
+void portFrontGoOnline(void)
+{
+    selected_folder_num = FOLDER1;
+    frontChangeMenu(MENU_ONLINE, FALSE);
+}
+
+void portFrontGoMode(void)
+{
+    selected_folder_num = FOLDER1;
+    frontChangeMenu(MENU_MODE_SELECT, FALSE);
+    setCursorPOSforMode(0);
+}
+
+void init_menu_online(void)
+{
+    load_walletbond();
+    portNetMenuEnter(portNetMenuWantsReturn());
+}
+
+void update_menu_online(void)
+{
+    return;
+}
+
+void interface_menu_online(void)
+{
+    s32 r;
+
+    if (walletinst[0] == NULL)
+    {
+        return;
+    }
+
+    viSetFovY(FOV_Y_F);
+    viSetAspect(ASPECT_RATIO_SD);
+    viSetZRange(100.0f, 10000.0f);
+    viSetUseZBuf(FALSE);
+
+    disable_all_switches(walletinst[0]);
+    set_item_visibility_in_objinstance(walletinst[0], SW_TABS, 1);
+    set_item_visibility_in_objinstance(walletinst[0], SW_PAPER, 1);
+    set_item_visibility_in_objinstance(walletinst[0], SW_OHMSS, 1);
+    set_item_visibility_in_objinstance(walletinst[0], SW_CONFIDENTIAL2, 1);
+
+    r = portNetMenuUpdate();
+    if (r == NETMENU_BACK)
+    {
+        frontChangeMenu(MENU_MODE_SELECT, FALSE);
+        cursor_h_pos = 126.0f;
+        cursor_v_pos = 0x11C;
+    }
+    else if (r == NETMENU_START)
+    {
+        /* portNetBeginMatch() already queued the stage. Like MENU_RUN_STAGE for the
+         * offline flow, leave MENU_ONLINE pending: the front end comes back to it
+         * (resume) when the stage returns (initmenus.c keeps menu_update). */
+        frontChangeMenu(MENU_ONLINE, TRUE);
+    }
+}
+
+Gfx *constructor_menu_online(Gfx *DL)
+{
+    NetMenuLine lines[24];
+    s32 n, i, x, y, w, h;
+
+    DL = viSetFillColor(DL, 0, 0, 0);
+    DL = viFillScreen(DL);
+    if (walletinst[0] == NULL)
+    {
+        return DL;
+    }
+    DL = frontSetupMenuBackground(DL);
+    DL = microcode_constructor(DL);
+
+    n = portNetMenuLines(lines, 24);
+    for (i = 0; i < n; i++)
+    {
+        x = lines[i].x;
+        y = lines[i].y;
+        if (lines[i].hi)
+        {
+            textMeasure(&h, &w, lines[i].text, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
+            DL = microcode_constructor_related_to_menus(DL, x - 6, y - 2, x + w + 6, y + 14, 0x32);
+        }
+        DL = frontPrintText(DL, &x, &y, lines[i].text, ptrFontZurichBoldChars, ptrFontZurichBold, lines[i].alpha, viGetX(), viGetY(), 0, 0);
+    }
+    return DL;
+}
+#endif
+
+
 void frontChangeMenu(MENU menu, s32 reload)
 {
     if ((menu == MENU_RUN_STAGE) || (menu == MENU_SPECTRUM_EMU))
@@ -8640,6 +8826,7 @@ static const char *d243MenuName(MENU m)
         case MENU_NO_CONTROLLERS:      return "MENU_NO_CONTROLLERS";
         case MENU_DISPLAY_CAST:        return "MENU_DISPLAY_CAST";
         case MENU_SPECTRUM_EMU:        return "MENU_SPECTRUM_EMU";
+        case MENU_ONLINE:              return "MENU_ONLINE";
         default:                       return "MENU_<unknown>";
     }
 }
@@ -8745,6 +8932,9 @@ void menu_init(void)
             case MENU_NO_CONTROLLERS:         update_menu16_nocontrollers();        break;
             case MENU_DISPLAY_CAST:           update_menu18_displaycast();          break;
             case MENU_SPECTRUM_EMU:           update_menu19_spectrum();             break;
+#ifdef PORT
+            case MENU_ONLINE:                 update_menu_online();                 break;
+#endif
         }
 
         if (menu_update > MENU_INVALID)
@@ -8798,6 +8988,9 @@ void menu_init(void)
             case MENU_NO_CONTROLLERS:         init_menu16_nocontroller();           break;
             case MENU_DISPLAY_CAST:           init_menu18_displaycast();            break;
             case MENU_SPECTRUM_EMU:           init_menu19_spectrum();               break;
+#ifdef PORT
+            case MENU_ONLINE:                 init_menu_online();                   break;
+#endif
         }
     }
 
@@ -8827,6 +9020,9 @@ void menu_init(void)
         case MENU_NO_CONTROLLERS:         interface_menu16_nocontrollers();         break;
         case MENU_DISPLAY_CAST:           interface_menu18_displaycast();           break;
         case MENU_SPECTRUM_EMU:           interface_menu19_spectrum();              break;
+#ifdef PORT
+        case MENU_ONLINE:                 interface_menu_online();                  break;
+#endif
         case MENU_RUN_STAGE:
             if (interface_menu0B_runstage())
             {
@@ -8928,6 +9124,11 @@ Gfx * menu_jump_constructor_handler(Gfx *DL)
         case MENU_DISPLAY_CAST:
             DL = constructor_menu18_displaycast(DL);
             break;
+#ifdef PORT
+        case MENU_ONLINE:
+            DL = constructor_menu_online(DL);
+            break;
+#endif
         case MENU_SPECTRUM_EMU:
             DL = constructor_menu19_spectrum(DL);
     }

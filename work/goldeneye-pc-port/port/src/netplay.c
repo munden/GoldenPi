@@ -21,6 +21,8 @@
 /* game state read for the desync hash (read-only) */
 #include "player.h"
 #include "stan.h"
+#include "gun.h"
+#include "bondinv.h"
 extern void stanResetHits(void);
 
 /* game globals (src/game/front.c, mp_weapon.c, boss.c); int-sized enums. */
@@ -65,6 +67,13 @@ const char *netplayName(void)
     }
     return def;
 }
+void netplaySetName(const char *name)
+{
+    snprintf(cfgName, sizeof cfgName, "%s", name);
+    configSave();
+}
+static int prefChar = -1;     /* character chosen in the lobby menu, -1 = by slot */
+void portNetSetLocalChar(int c) { prefChar = c; }
 const char *netplayServer(void) { return cfgServer[0] ? cfgServer : "pi.munden.org"; }
 int netplayPort(void) { return cfgPort; }
 
@@ -123,6 +132,8 @@ static struct Match {
     Pad      in[NET_MAX_PLAYERS][RING];
     uint32_t recvNext[NET_MAX_PLAYERS];   /* next frame expected from player p */
     int      dropped[NET_MAX_PLAYERS];
+    int      left[NET_MAX_PLAYERS];       /* dropped[] set because the player finished normally (BYE) */
+    int      aborting;
     uint32_t peerHash[NET_MAX_PLAYERS][RING];
     uint8_t  peerHashOk[NET_MAX_PLAYERS][RING];
     uint32_t localHash[RING];
@@ -155,6 +166,8 @@ static void sinkInput(int player, const uint8_t *d, int len)
     if (player < 0 || player >= NET_MAX_PLAYERS || len < 1) return;
     if (d[0] == 1 && len >= 3) {                 /* CONFIG: char, control style */
         M.cfgGot[player] = 1; M.cfgChar[player] = d[1]; M.cfgStyle[player] = d[2];
+    } else if (d[0] == 3) {                      /* BYE: that player left the stage normally */
+        M.left[player] = 1; M.dropped[player] = 1;
     } else if (d[0] == 2 && len >= 13) {         /* FRAME */
         uint32_t f = rd32(d + 1);
         Pad *p;
@@ -258,8 +271,16 @@ static void botPad(int slot, uint32_t frame, Pad *p)
     p->btn = (uint16_t)b;
 }
 
+static int duelAt(void)    /* dev: GE_NETDUEL=<net frame> face everybody at player 0 and hold fire from there on */
+{
+    static int v = -1;
+    if (v < 0) v = envInt("GE_NETDUEL", 0);
+    return v;
+}
+
 static void localPad(uint32_t frame, Pad *p)
 {
+    if (duelAt() && frame >= (uint32_t)duelAt()) { p->sx = 0; p->sy = 0; p->btn = (uint16_t)(0x0008 | ((frame % 12) < 4 ? 0x2000 : 0)); return; }
     if (M.bot) { botPad(M.you, frame, p); }
     else {
         int8_t sx, sy; uint16_t b;
@@ -393,7 +414,7 @@ void portNetBeginMatch(const NetStart *st)
     M.bot = envInt("GE_NETBOT", 0);
     M.botSeed = (uint32_t)envInt("GE_NETBOTSEED", 1);
     M.maxFrames = envInt("GE_NETMAXFRAMES", 0);
-    M.localChar = envInt("GE_NETCHAR", st->yourPlayer);
+    M.localChar = envInt("GE_NETCHAR", prefChar >= 0 ? prefChar : st->yourPlayer);
     M.localStyle = inputNetControlStyle();
     gamemode = GAMEMODE_MULTI_;
     selected_difficulty = DIFFICULTY_MULTI_;
@@ -476,6 +497,9 @@ void portNetStageLoad(int stage)
                  player_char[0], player_char[1], player_char[2], player_char[3]);
 }
 
+static int matchEnded;
+int portNetMatchEndedTake(void) { int r = matchEnded; matchEnded = 0; return r; }
+
 /* Stage-exit hook. */
 void portNetStageEnd(void)
 {
@@ -486,12 +510,14 @@ void portNetStageEnd(void)
         return;
     }
     if (!M.active) return;
+    if (!M.aborting && netState() == NETC_ONLINE) { uint8_t bye = 3; netSendInput(&bye, 1); }
     portNetJoyDisable();
     gfx_set_present_pane(0, 0, 0, 0);
     inputNetLock(0);
     pinOptions(0);
     M.active = 0;
     M.pending = 0;
+    matchEnded = 1;
     sysLogPrintf(LOG_NOTE, "net: match left");
 }
 
@@ -518,6 +544,34 @@ static void finalReport(void)
                      g_playerPointers[i] ? (double)g_playerPointers[i]->bondhealth : -1.0);
 }
 
+extern void bossRunTitleStage(void);
+static char endMsg[48];
+
+/* Short reason for the lobby screen after a match ended abnormally ("" = normal end). */
+const char *portNetTakeEndMessage(void)
+{
+    static char out[48];
+    snprintf(out, sizeof out, "%s", endMsg);
+    endMsg[0] = 0;
+    return out;
+}
+
+/* End the match on this machine: back to the front end, out of the lobby, with a message. */
+static void abortMatch(const char *why)
+{
+    if (M.aborting) return;
+    M.aborting = 1;
+    sysLogPrintf(LOG_ERROR, "net: match ended: %s", why);
+    snprintf(endMsg, sizeof endMsg, "%s", why);
+    finalReport();
+    if (M.maxFrames) portQuit(2);
+    netSendLeave();
+    bossRunTitleStage();
+}
+
+extern int32_t D_80048394, g_MpTime;   /* match clock and time limit (lv.c) */
+static void mpMeet(void);
+
 void portNetFrame(void)
 {
     uint64_t now, target, waitStart;
@@ -543,17 +597,22 @@ void portNetFrame(void)
             gfx_set_present_pane((int)lp->viewleft, (int)lp->viewtop, (int)lp->viewx, (int)lp->viewy);
     }
 
+    for (p = 0; p < M.n; p++)
+        if (p != M.you && M.dropped[p] && !M.left[p] && !M.aborting) {   /* neutral pads until we leave */
+            abortMatch("A PLAYER LEFT");
+            return;
+        }
+    if (M.aborting) return;
+
     /* inputs for F from everyone (our own were produced `delay` frames ago) */
     waitStart = sysGetMicroseconds();
     for (;;) {
         netPump();
         if (haveInputs(F)) break;
         if (netState() != NETC_ONLINE || sysGetMicroseconds() - waitStart > 20000000ull) {
-            sysLogPrintf(LOG_ERROR, "net: lost the match (%s)", netState() != NETC_ONLINE ? netErrorText() : "peer silent for 20 s");
             M.desync = 2;
-            finalReport();
-            if (M.maxFrames) portQuit(2);
-            break;
+            abortMatch(netState() != NETC_ONLINE ? "CONNECTION LOST" : "A PLAYER STOPPED ANSWERING");
+            return;
         }
         sysSleep(500);
     }
@@ -570,6 +629,8 @@ void portNetFrame(void)
                     sysLogPrintf(LOG_ERROR, "NETDESYNC at frame %u (state before frame %u): local=%08x player%d=%08x",
                                  F, hf, M.localHash[hf & (RING - 1)], p, M.peerHash[p][F & (RING - 1)]);
                     M.desync = 1;
+                    abortMatch("OUT OF SYNC");
+                    return;
                 }
             }
         }
@@ -588,6 +649,28 @@ void portNetFrame(void)
     if (M.maxFrames && (int)F >= M.maxFrames) {
         finalReport();
         portQuit(0);
+    }
+
+    if (duelAt() && F >= (uint32_t)duelAt() && ((F - (uint32_t)duelAt()) % 60) == 0 && (F - (uint32_t)duelAt()) < 600) {
+        int i;
+        for (i = 0; i < M.n; i++)
+            if (g_playerPointers[i] && g_playerPointers[i]->prop)
+                sysLogPrintf(LOG_NOTE, "duel: F=%u p%d pos %.0f,%.0f,%.0f item=%d/%d hp=%.2f dead=%d pts=%d", F, i,
+                             (double)g_playerPointers[i]->prop->pos.x, (double)g_playerPointers[i]->prop->pos.y,
+                             (double)g_playerPointers[i]->prop->pos.z, (int)g_playerPointers[i]->hand_item[0], (int)g_playerPointers[i]->hand_item[1],
+                             (double)g_playerPointers[i]->bondhealth, (int)g_playerPointers[i]->bonddead,
+                             (int)get_points_for_mp_player(i));
+    }
+    if (duelAt() && F == (uint32_t)duelAt()) mpMeet();   /* dev: scripted face-to-face engagement */
+    {   /* dev: GE_NETCORRUPT=<net frame> flips one RNG bit on THIS machine only (provokes a desync) */
+        static int corruptAt = -1;
+        if (corruptAt < 0) corruptAt = envInt("GE_NETCORRUPT", 0);
+        if (corruptAt && F == (uint32_t)corruptAt) g_randomSeed ^= 1;
+    }
+    {   /* dev: GE_NETSKIP=<net frame> jumps the match clock to 6 s before the time limit (same frame on every machine) */
+        static int skipAt = -1;
+        if (skipAt < 0) skipAt = envInt("GE_NETSKIP", 0);
+        if (skipAt && F == (uint32_t)skipAt && g_MpTime > 0) D_80048394 = g_MpTime - 400;
     }
 
     /* fixed simulation step */
@@ -621,6 +704,7 @@ static void mpMeet(void)
 {
     struct player *p0 = g_playerPointers[0];
     int k;
+    float meetDist = (float)envInt("GE_NETDUELDIST", 170);
     if (!p0 || !p0->prop) return;
     for (k = 1; k < M.n; k++) {
         struct player *pk = g_playerPointers[k];
@@ -629,7 +713,7 @@ static void mpMeet(void)
         set_cur_player(k);
         {
             float th = p0->vv_theta * 0.01745329252f, a = th + 1.5707963f * (float)(k - 1);
-            pos.x = p0->prop->pos.x + 170.0f * sinf(a); pos.z = p0->prop->pos.z + 170.0f * cosf(a);
+            pos.x = p0->prop->pos.x - meetDist * sinf(a); pos.z = p0->prop->pos.z + meetDist * cosf(a);
             pk->vv_theta = p0->vv_theta + 180.0f + 90.0f * (float)(k - 1);   /* face p0 */
             if (pk->vv_theta >= 360.f) pk->vv_theta -= 360.f;
         }
@@ -646,11 +730,19 @@ static void mpMeet(void)
         }
         pk->stanHeight = p0->stanHeight; pk->field_70 = p0->field_70; pk->field_6C = p0->field_6C;
     }
+    if (envInt("GE_NETDUELGUN", 0)) {        /* dev: arm everybody (players start with fists) */
+        for (k = 0; k < M.n; k++) {
+            if (!g_playerPointers[k]) continue;
+            set_cur_player(k);
+            bondinvAddInvItem(ITEM_AK47);
+            add_ammo_to_weapon(ITEM_AK47, 200);
+            currentPlayerEquipWeaponWrapper(GUNRIGHT, ITEM_AK47);
+        }
+    }
     set_cur_player(0);
     sysLogPrintf(LOG_NOTE, "mptest: meet (dev assist) at p0=%.0f,%.0f,%.0f", (double)p0->prop->pos.x, (double)p0->prop->pos.y, (double)p0->prop->pos.z);
 }
 
-extern int32_t D_80048394, g_MpTime;   /* match clock and time limit (lv.c) */
 
 static int mpTestTick(int atTitle)
 {
@@ -708,8 +800,14 @@ static int mpTestTick(int atTitle)
     return 1;
 }
 
+extern void portFrontGoOnline(void);
+extern void portFrontGoMode(void);
 void portNetIdleTick(int atTitle)
 {
+    static int jump = -1, jf;
+    if (jump < 0) jump = envInt("GE_NETMENU", 0);
+    if (jump && atTitle && ++jf == 150) { if (jump == 2) portFrontGoMode(); else portFrontGoOnline(); }     /* dev: straight to the lobby screens */
+    if (jump) return;
     if (mpTestTick(atTitle)) return;
     static int mode = -1;          /* 0 off, 1 host, 2 join */
     static int frames, phase;

@@ -37,6 +37,9 @@ const char *netplayName(void);
 const char *netplayServer(void);
 int         netplayPort(void);
 
+/* "" or a short reason if the last match ended abnormally (desync, player left, connection lost). */
+const char *portNetTakeEndMessage(void);
+
 /* Called once per frame from the main loop while no match is running. */
 void portNetIdleTick(int atTitle);
 
