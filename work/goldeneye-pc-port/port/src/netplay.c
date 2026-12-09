@@ -598,7 +598,7 @@ void portNetFrame(void)
     }
 
     for (p = 0; p < M.n; p++)
-        if (p != M.you && M.dropped[p] && !M.left[p] && !M.aborting) {   /* neutral pads until we leave */
+        if (p != M.you && M.dropped[p] && !M.left[p] && !M.aborting && !(M.maxFrames && F + 30 >= (uint32_t)M.maxFrames)) {   /* neutral pads until we leave */
             abortMatch("A PLAYER LEFT");
             return;
         }
