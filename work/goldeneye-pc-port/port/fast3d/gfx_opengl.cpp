@@ -1386,7 +1386,69 @@ static void gfx_opengl_set_use_alpha(bool use_alpha, bool modulate) {
     }
 }
 
+#ifdef GE_GLVERIFY
+/* -DGE_GLVERIFY=1: before every draw, compare the REAL GL state (glGet*) with what the unoptimised
+ * renderer would have set: the texture bound on units 0/1 (gl_bound_tex), the active program, and for
+ * every attribute location enabled/size/stride/offset of gl_current_prg (all others disabled). Counts
+ * mismatches, logs the first 20 and a summary every 120 frames. Bypasses the shadows (glad_ calls). */
+static unsigned long long gl_vf_draws, gl_vf_bad;
+static void gl_verify_draw(void) {
+    struct ShaderProgram* prg = gl_current_prg;
+    if (!prg) return;
+    gl_vf_draws++;
+    int bad = 0;
+    GLint act = 0, cur = 0;
+    glad_glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+    for (int u = 0; u < 2; u++) {
+        if (!prg->used_textures[u]) continue;
+        glad_glActiveTexture(GL_TEXTURE0 + u);
+        glad_glGetIntegerv(GL_TEXTURE_BINDING_2D, &cur);
+        if ((GLuint)cur != gl_bound_tex[u]) {
+            if (gl_vf_bad < 20) sysLogPrintf(LOG_WARNING, "GLVERIFY: unit %d bound %d expected %u", u, cur, gl_bound_tex[u]);
+            bad++;
+        }
+    }
+    glad_glActiveTexture((GLenum)act);
+    GLint p = 0;
+    glad_glGetIntegerv(GL_CURRENT_PROGRAM, &p);
+    if ((GLuint)p != prg->opengl_program_id) { bad++; if (gl_vf_bad < 20) sysLogPrintf(LOG_WARNING, "GLVERIFY: program %d expected %u", p, prg->opengl_program_id); }
+    bool want[16] = {};
+    size_t pos = 0;
+    for (int i = 0; i < prg->num_attribs; i++) {
+        const GLint loc = prg->attrib_locations[i];
+        if (loc >= 0 && loc < 16) {
+            want[loc] = true;
+            GLint en = 0, sz = 0, st = 0;
+            void* ptr = NULL;
+            glad_glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
+            glad_glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &sz);
+            glad_glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &st);
+            glad_glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+            if (!en || sz != prg->attrib_sizes[i] || st != (GLint)(prg->num_floats * sizeof(float)) ||
+                (uintptr_t)ptr != pos * sizeof(float)) {
+                if (gl_vf_bad < 20) sysLogPrintf(LOG_WARNING, "GLVERIFY: attr loc %d en=%d size=%d/%d stride=%d/%d off=%lu/%lu", loc, en,
+                    sz, prg->attrib_sizes[i], st, (int)(prg->num_floats * sizeof(float)), (unsigned long)(uintptr_t)ptr, (unsigned long)(pos * sizeof(float)));
+                bad++;
+            }
+        }
+        pos += prg->attrib_sizes[i];
+    }
+    for (int loc = 0; loc < gl_max_vertex_attribs && loc < 16; loc++) {
+        if (want[loc]) continue;
+        GLint en = 0;
+        glad_glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
+        if (en) { bad++; if (gl_vf_bad < 20) sysLogPrintf(LOG_WARNING, "GLVERIFY: attr loc %d enabled but unused", loc); }
+    }
+    if (bad) gl_vf_bad += bad;
+    if (gl_vf_draws % 20000 == 0)
+        sysLogPrintf(LOG_NOTE, "GLVERIFY: draws=%llu mismatches=%llu", gl_vf_draws, gl_vf_bad);
+}
+#endif
+
 static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+#ifdef GE_GLVERIFY
+    gl_verify_draw();
+#endif
     // printf("flushing %d tris\n", buf_vbo_num_tris);
     glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);

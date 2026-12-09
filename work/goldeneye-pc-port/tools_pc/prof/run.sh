@@ -1,7 +1,7 @@
 #!/bin/sh
 # run.sh <outdir> <bin> <args...>  env: DISP W H FRAMES AUDIO(1=on) PRE(wrapper e.g. valgrind...) GE_RUN
 OUT=$1; BIN=$2; shift 2
-D=${DISP:-:78}
+D=${DISP:-:78}; DETERM=${DETERM-1}; DETERMENV=; [ -n "$DETERM" ] && DETERMENV=GE_DETERM=1
 rm -rf "$OUT"; mkdir -p "$OUT/data"
 run=${GE_RUN:-/home/user/n64/ge-mp}
 for f in "$run"/data/ge007.*.z64 "$run"/data/pccg-* "$run"/data/pcmodels-*; do
@@ -25,8 +25,8 @@ INI
 Xvfb "$D" -screen 0 ${W:-640}x${H:-480}x24 >/dev/null 2>&1 & XP=$!
 sleep 1
 cd "$OUT"
-DISPLAY=$D SDL_AUDIODRIVER=dummy LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=${LPT:-2} \
- GE_DETERM=1 GE_QUITFRAME=${FRAMES:-600} GE_GLCOUNT=${GLC:-60} GE_D250=1 \
+env DISPLAY=$D SDL_AUDIODRIVER=dummy LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=${LPT:-2} \
+ $DETERMENV GE_RSEED=${RSEED:-1234} GE_QUITFRAME=${FRAMES:-600} GE_GLCOUNT=${GLC:-60} GE_D250=1 \
  timeout ${TMO:-300} $PRE "$BIN" --gl-version 2.0es "$@" > run.log 2>&1
 echo "exit=$?" >> run.log
 kill $XP 2>/dev/null; sleep 0.5; kill -9 $XP 2>/dev/null
