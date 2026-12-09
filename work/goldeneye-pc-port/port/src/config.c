@@ -43,14 +43,14 @@ PD_CONSTRUCTOR static void configDebugInit(void)
 
 const char *configGetFrameDump(void)
 {
-    const char *e = getenv("GE_PCDUMP");
+    const char *e = PORT_GETENV("GE_PCDUMP");
     if (e && *e) return e;
     return dbgFrameDump[0] ? dbgFrameDump : NULL;
 }
 
 int configGetInputLog(void)
 {
-    return getenv("GE_INPUTLOG") ? 1 : dbgInputLog;
+    return PORT_GETENV("GE_INPUTLOG") ? 1 : dbgInputLog;
 }
 
 #define MAX_OPTIONS 256

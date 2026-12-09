@@ -262,7 +262,7 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
 #ifdef PORT
                 {
                     static int ge_d116 = -1;
-                    if (ge_d116 < 0) ge_d116 = getenv("GE_D116") ? 1 : 0;
+                    if (ge_d116 < 0) ge_d116 = PORT_GETENV("GE_D116") ? 1 : 0;
                     if (ge_d116) {
                         const unsigned char *pd = (const unsigned char *)curchar->pixeldata;
                         int c = curchar->index;
@@ -538,7 +538,7 @@ Gfx *textRenderGlyphOutlined(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar,
 #ifdef PORT
             {
                 static int ge_d116 = -1;
-                if (ge_d116 < 0) ge_d116 = getenv("GE_D116") ? 1 : 0;
+                if (ge_d116 < 0) ge_d116 = PORT_GETENV("GE_D116") ? 1 : 0;
                 if (ge_d116) {
                     const unsigned char *pd = (const unsigned char *)curchar->pixeldata;
                     int c = curchar->index;

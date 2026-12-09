@@ -140,7 +140,7 @@ void load_object_fill_header(struct ModelFileHeader *objheader, u8 *name, u8* ds
     objheader->RootNode = (struct ModelNode *)&objheader->Textures[objheader->numtextures];
 
 #if defined(PORT) /* TEMP D86: correlate header identity with the model name at load time */
-    if (getenv("GE_D86")) {
+    if (PORT_GETENV("GE_D86")) {
         fprintf(stderr, "[D86] load_object_fill_header name=%s objheader=%p filedata=%p RootNode=%p numSwitches=%d numtextures=%d\n",
                 (const char *)name, (void *)objheader, (void *)filedata, (void *)objheader->RootNode,
                 objheader->numSwitches, objheader->numtextures);

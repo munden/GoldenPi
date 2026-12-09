@@ -702,7 +702,7 @@ static void scriptApplyToken(struct scriptEntry *e, const char *s, int n)
 static void scriptParse(void)
 {
     scriptCount = 0;
-    const char *env = getenv("GE_INPUTSCRIPT");
+    const char *env = PORT_GETENV("GE_INPUTSCRIPT");
     if (!env || !*env) {
         return;
     }

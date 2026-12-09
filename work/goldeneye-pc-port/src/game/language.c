@@ -428,7 +428,7 @@ u8 * langGet(s32 slotID)
 #endif
 #ifdef PORT
     /* TEMP D65: log NULL-bank derefs (cast screen langGet crash). */
-    if (getenv("GE_D63")) {
+    if (PORT_GETENV("GE_D63")) {
         static int d65first = 1;
         if (d65first) {
             d65first = 0;

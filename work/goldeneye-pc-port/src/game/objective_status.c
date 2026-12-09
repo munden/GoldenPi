@@ -294,7 +294,7 @@ OBJECTIVESTATUS get_status_of_objective(s32 objectiveNum) //#MATCH
                        (type / ref id / stride / status) -- gated by g_savelogObjOnce
                        so only the bossReturnTitleStage completion check logs, not
                        the per-frame poll. */
-                    if (g_savelogObjOnce && getenv("GE_SAVELOG"))
+                    if (g_savelogObjOnce && PORT_GETENV("GE_SAVELOG"))
                         osSyncPrintf("SAVELOG:     crit obj=%d type=%d ObjRefID=%d "
                                      "MinDif=%d stride=%d curstat=%d\n",
                                      objectiveNum, (int)objective->type, (int)objective->ObjRefID,
@@ -340,7 +340,7 @@ bool objectiveIsAllComplete(void)
         objdiff = get_difficulty_for_objective(objective);
         curdiff = lvlGetSelectedDifficulty();
 #ifdef PORT
-        if (g_savelogObjOnce && getenv("GE_SAVELOG"))
+        if (g_savelogObjOnce && PORT_GETENV("GE_SAVELOG"))
             osSyncPrintf("SAVELOG:   obj %d/%d objdiff=%d curdiff=%d status=%d\n",
                          objective, objectiveGetCount(), (int)objdiff, (int)curdiff,
                          (int)get_status_of_objective(objective));

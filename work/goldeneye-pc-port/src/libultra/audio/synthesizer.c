@@ -127,7 +127,7 @@ void alSynNew(ALSynth *drvr, ALSynConfig *c)
          * PVoice -> decoder/resampler/env-state address map at synth init,
          * so offline voicedump slot addresses can be tied to WIRE filter
          * addresses (and hence to wave tables / sound indices). */
-        if (getenv("GE_AUDIOTRACE")) {
+        if (PORT_GETENV("GE_AUDIOTRACE")) {
             static FILE *mf = NULL;
             if (!mf) { mf = fopen("audiotrace_wire.log", "a"); if (mf) setvbuf(mf, NULL, _IONBF, 0); }
             if (i == 0)

@@ -10010,7 +10010,7 @@ void chrSetStageFlags(ChrRecord *self, s32 arg1)
     s32 aid;
     bool aig;
 
-    if (s_objt < 0) { s_objt = getenv("GE_OBJT") != NULL; }
+    if (s_objt < 0) { s_objt = PORT_GETENV("GE_OBJT") != NULL; }
     objtlog = s_objt && (arg1 & 0x0000FFFF) && (s_objtn < 500);
     if (objtlog)
     {
@@ -10041,7 +10041,7 @@ void chrUnsetStageFlags(ChrRecord *self, u32 flags)
     s32 aid;
     bool aig;
 
-    if (s_objtu < 0) { s_objtu = getenv("GE_OBJT") != NULL; }
+    if (s_objtu < 0) { s_objtu = PORT_GETENV("GE_OBJT") != NULL; }
     objtulog = s_objtu && (flags & 0x0000FFFF) && (s_objtun < 500);
     if (objtulog)
     {
@@ -10187,7 +10187,7 @@ bool chrGoToBond(ChrRecord *self, SPEED speed)
     static int s_d309n = 0;
     int d309log;
 
-    if (s_d309 < 0) { s_d309 = getenv("GE_D309") != NULL; }
+    if (s_d309 < 0) { s_d309 = PORT_GETENV("GE_D309") != NULL; }
     d309log = s_d309 && (self->ailist == (AIRecord *)m_RunToBondPersistent) && (s_d309n < 400);
 #endif
 

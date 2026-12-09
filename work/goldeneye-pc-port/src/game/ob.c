@@ -162,7 +162,7 @@ void obLoadBGFileBytesAtOffset(u8 *bgname, u8 *target, s32 offset, s32 len)
 
 #ifdef PORT
   /* TEMP D69: trace BG-file loads (env GE_D69=1). */
-  if (getenv("GE_D69"))
+  if (PORT_GETENV("GE_D69"))
     fprintf(stderr, "D69 obLoadBGFile %s idx=%d rom_size=0x%X hw=0x%08X off=0x%X len=0x%X\n",
             (const char *)bgname, index,
             (unsigned)resource_lookup_data_array[index].rom_size,
@@ -224,7 +224,7 @@ void obLoadBGFileBytesAtOffset(u8 *bgname, u8 *target, s32 offset, s32 len)
 
 #ifdef PORT
   /* TEMP D69: trace BG-file loads (env GE_D69=1). */
-  if (getenv("GE_D69"))
+  if (PORT_GETENV("GE_D69"))
     fprintf(stderr, "D69 obLoadBGFile %s idx=%d rom_size=0x%X hw=0x%08X off=0x%X len=0x%X\n",
             (const char *)bgname, index,
             (unsigned)resource_lookup_data_array[index].rom_size,

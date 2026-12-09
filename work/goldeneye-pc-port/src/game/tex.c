@@ -856,7 +856,7 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
                 tex = texFindInPool(texnum, texpool);
 
 #if defined(PORT)
-                if (getenv("GE_D85TEX"))
+                if (PORT_GETENV("GE_D85TEX"))
                     osSyncPrintf("D85TEX noop texnum=%d type=%d tex=%p\n",
                                  (int)texnum, (int)(in->words.w0 & 7), (void *)tex);
 #endif
@@ -1047,7 +1047,7 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
 
             default:
 #if defined(PORT)
-                if (getenv("GE_D85TEX")) {
+                if (PORT_GETENV("GE_D85TEX")) {
                     u8 op = (u8)(in->words.w0 >> 24);
                     if (op == 0xFD || op == 0xF5 || op == 0xF3 || op == 0xF2)
                         osSyncPrintf("D85TEX passthru op=%02x w0=%08x w1=%08x\n",

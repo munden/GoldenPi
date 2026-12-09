@@ -835,7 +835,7 @@ void videoPumpEvents(void)
     {
         static int quitFrame = -1;
         if (quitFrame < 0) {
-            const char *q = getenv("GE_QUITFRAME");
+            const char *q = PORT_GETENV("GE_QUITFRAME");
             quitFrame = (q && atoi(q) > 0) ? atoi(q) : 0;
         }
         if (quitFrame > 0 && (int)frames >= quitFrame) {
@@ -887,7 +887,7 @@ static void videoPreSwapCapture(void)
      * during normal gameplay. Set GE_VIDEO_DIAG=1 for bring-up diagnostics. */
     static int videoDiag = -1;
     if (videoDiag < 0) {
-        const char *env = getenv("GE_VIDEO_DIAG");
+        const char *env = PORT_GETENV("GE_VIDEO_DIAG");
         videoDiag = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
     }
     if (videoDiag) {
@@ -1014,7 +1014,7 @@ static void videoPreSwapCapture(void)
             /* GE_PCDUMP_SRC=render: the low-res off-screen render (before scale-up) instead of the final screen */
             static int dumpRender = -1;
             if (dumpRender < 0) {
-                const char *src = getenv("GE_PCDUMP_SRC");
+                const char *src = PORT_GETENV("GE_PCDUMP_SRC");
                 dumpRender = (src && src[0] == 'r') ? 1 : 0;
             }
             if (!(dumpRender && gfx_opengl_dump_render_target(path))) {
@@ -1055,7 +1055,7 @@ void videoEndFrame(void)
     {
         static int cgStart = -1, cgStop = 0;
         if (cgStart < 0) {
-            const char *a = getenv("GE_CGSTART"), *b = getenv("GE_CGSTOP");
+            const char *a = PORT_GETENV("GE_CGSTART"), *b = PORT_GETENV("GE_CGSTOP");
             cgStart = a ? atoi(a) : 0;
             cgStop = b ? atoi(b) : 0;
         }

@@ -1095,7 +1095,7 @@ s32 get_debug_enable_all_levels_flag(void) {
      * the objective-completion -> save-unlock chain is being fixed, M-30). */
     {
         static int c = -1;
-        if (c < 0) c = getenv("GE_UNLOCK_ALL") ? 1 : 0;
+        if (c < 0) c = PORT_GETENV("GE_UNLOCK_ALL") ? 1 : 0;
         if (c) return 1;
     }
 #endif

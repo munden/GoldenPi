@@ -622,7 +622,7 @@ void gunUpdateAndFire(GUNHAND handnum)
     {
         static int dvm = -1;
         static u32 dvm_last[2] = {0, 0};
-        if (dvm < 0) dvm = getenv("GE_DVM") != NULL;
+        if (dvm < 0) dvm = PORT_GETENV("GE_DVM") != NULL;
         if (dvm && handnum < 2) {
             u32 now = (u32)(osGetTime() / 1000000);
             if (now != dvm_last[handnum]) {
@@ -1686,7 +1686,7 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
         {
             static int dvmr = -1;
             static u32 dvmr_last[2] = {0, 0};
-            if (dvmr < 0) dvmr = getenv("GE_DVM") != NULL;
+            if (dvmr < 0) dvmr = PORT_GETENV("GE_DVM") != NULL;
             if (dvmr && handnum < 2) {
                 u32 now = (u32)(osGetTime() / 1000000);
                 if (now != dvmr_last[handnum]) {

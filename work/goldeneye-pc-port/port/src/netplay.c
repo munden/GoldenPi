@@ -839,7 +839,7 @@ void portNetIdleTick(int atTitle)
     uint64_t now;
 
     if (mode < 0) {
-        const char *e = getenv("GE_NETTEST");
+        const char *e = PORT_GETENV("GE_NETTEST");
         mode = e ? (strcmp(e, "host") == 0 ? 1 : strcmp(e, "join") == 0 ? 2 : 0) : 0;
         want = envInt("GE_NETPLAYERS", 2);
     }

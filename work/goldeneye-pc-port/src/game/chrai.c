@@ -807,7 +807,7 @@ s32 chraiGoToLabel(AIRecord *AIList, s32 Offset, u8 LabelNum)
                 static int s_d309g = -1;
                 static int s_d309gn = 0;
 
-                if (s_d309g < 0) { s_d309g = getenv("GE_D309") != NULL; }
+                if (s_d309g < 0) { s_d309g = PORT_GETENV("GE_D309") != NULL; }
                 if (s_d309g && s_d309gn < 400)
                 {
                     osSyncPrintf("D309: LABEL-NOT-FOUND list=%p off=%d label=%d\n",
@@ -1161,7 +1161,7 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                      * every time this specific anim_id fires. Env-gated
                      * (GE_D243M, already cached elsewhere), essentially free
                      * when unset. Diagnosis only. */
-                    if (getenv("GE_D243M") != NULL)
+                    if (PORT_GETENV("GE_D243M") != NULL)
                     {
                         /* M-170 correction: the first version of this probe
                          * filtered on anim_id==0xb100 and got ZERO hits
@@ -3421,7 +3421,7 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                         static int s_d309p = -1;
                         static int s_d309pn = 0;
 
-                        if (s_d309p < 0) { s_d309p = getenv("GE_D309") != NULL; }
+                        if (s_d309p < 0) { s_d309p = PORT_GETENV("GE_D309") != NULL; }
                         if (s_d309p && s_d309pn < 400)
                         {
                             s32 sz = d310ItemSize(AiListp, Offset, d310global);

@@ -361,7 +361,7 @@ f32 g_MpSwirlDistance;
 static int d243mEnabled(void)
 {
     static int s = -1;
-    if (s < 0) { s = getenv("GE_D243M") != NULL; }
+    if (s < 0) { s = PORT_GETENV("GE_D243M") != NULL; }
     return s;
 }
 
@@ -919,7 +919,7 @@ void bondviewSetCameraMode(s32 arg0)
     g_CameraAfterCinema = 0;
 
 #ifdef PORT
-    if (getenv("GE_D160")) {
+    if (PORT_GETENV("GE_D160")) {
         osSyncPrintf("D160: bondviewSetCameraMode(%d) stage=%d IntroSwirl=%d introAnimIdx=%d caller=%p\n",
                      (int)arg0, (int)bossGetStageNum(), (int)g_IntroSwirl,
                      (int)g_IntroAnimationIndex, __builtin_return_address(0));
@@ -1695,7 +1695,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
              * M-141/M-142 -- the pad-orbit branch below was ruled out with
              * zero hits, so the Dam cutscene must be reaching this branch
              * or the gBondViewCutscene branch further down instead). */
-            if (getenv("GE_D243CAM")) {
+            if (PORT_GETENV("GE_D243CAM")) {
                 osSyncPrintf("D243CAM lookatpad: pos=%.2f,%.2f,%.2f pos2=%.2f,%.2f,%.2f\n",
                              (double) pos->f[0], (double) pos->f[1], (double) pos->f[2],
                              (double) pos2->f[0], (double) pos2->f[1], (double) pos2->f[2]);
@@ -1748,7 +1748,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
              * zero hits in M-141/M-142). theta/verta are the spherical
              * angles driving pos2's look-at offset from pos; a jump/jitter
              * in either between calls would show up as the reported shake. */
-            if (getenv("GE_D243CAM")) {
+            if (PORT_GETENV("GE_D243CAM")) {
                 osSyncPrintf("D243CAM cutscene: pos=%.2f,%.2f,%.2f pos2=%.2f,%.2f,%.2f theta=%.4f verta=%.4f\n",
                              (double) pos->f[0], (double) pos->f[1], (double) pos->f[2],
                              (double) pos2->f[0], (double) pos2->f[1], (double) pos2->f[2],
@@ -1795,7 +1795,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
          * wall-clock sim-tick count, normally clamped to <=6 but not
          * necessarily steady at 1) is jittering frame-to-frame in a way that
          * would show up as this exact judder. */
-        if (getenv("GE_D243CAM")) {
+        if (PORT_GETENV("GE_D243CAM")) {
             osSyncPrintf("D243CAM: dt=%.4f angle=%.4f pos=%.2f,%.2f,%.2f pad=%d\n",
                          (double) g_GlobalTimerDelta, (double) flt_CODE_bss_80079A00,
                          (double) pos->f[0], (double) pos->f[1], (double) pos->f[2],
@@ -2330,7 +2330,7 @@ s32 bondviewTryMoveToStan(struct coord3d *arg0, StandTile **stan)
         sp90 = g_CurrentPlayer->field_488.current_tile_ptr;
 
 #ifdef PORT
-        if (sp90 == NULL && getenv("GE_D90")) {
+        if (sp90 == NULL && PORT_GETENV("GE_D90")) {
             static int d90n = 0;
             if (d90n++ < 8)
                 fprintf(stderr, "D90 bondviewTryMoveToStan: current_tile_ptr NULL "
@@ -10500,7 +10500,7 @@ s32 playerTick(PropRecord *prop)
         static int d243SwirlTarget = -2; /* -2 = uncached, -1 = disabled */
         static int d243SwirlTick = 0;
         if (d243SwirlTarget == -2) {
-            const char *e = getenv("GE_D243SWIRL");
+            const char *e = PORT_GETENV("GE_D243SWIRL");
             d243SwirlTarget = e ? atoi(e) : -1;
         }
         if (d243SwirlTarget >= 0) {

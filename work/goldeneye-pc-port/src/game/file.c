@@ -43,7 +43,7 @@ void end_of_mission_briefing(void)
     s16 var1;
 
 #ifdef PORT
-    if (getenv("GE_SAVELOG"))
+    if (PORT_GETENV("GE_SAVELOG"))
         osSyncPrintf("SAVELOG: end_of_mission_briefing briefingpage=%d selected_difficulty=%d "
                      "appendCheat=%d folder=%d%s\n", (int)briefingpage, (int)selected_difficulty,
                      (int)g_AppendCheatSinglePlayer, (int)selected_folder_num,

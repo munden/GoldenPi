@@ -401,11 +401,11 @@ void lvlStageLoad(s32 stage)
          * row (default 1 = Dam); GE_STARTMENU_DIFF=<0..3> the difficulty.
          * Not compiled without PORT; no effect unless the env var is set. */
         {
-            const char *sm = getenv("GE_STARTMENU");
+            const char *sm = PORT_GETENV("GE_STARTMENU");
             if (sm && *sm) {
                 s32 want = (s32)strtol(sm, NULL, 0);
-                const char *pg = getenv("GE_STARTMENU_PAGE");
-                const char *df = getenv("GE_STARTMENU_DIFF");
+                const char *pg = PORT_GETENV("GE_STARTMENU_PAGE");
+                const char *df = PORT_GETENV("GE_STARTMENU_DIFF");
                 s32 page = pg && *pg ? (s32)strtol(pg, NULL, 0) : 1;
                 s32 diff = df && *df ? (s32)strtol(df, NULL, 0) : DIFFICULTY_AGENT;
 

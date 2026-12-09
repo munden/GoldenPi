@@ -75,8 +75,8 @@ static s32 d193aAnimIndex(void *anim) {
 }
 static void d193aSample(ChrRecord *chr, Model *model) {
     if (d193a_mode < 0) {
-        d193a_mode = getenv("GE_D193A") != NULL;
-        const char *o = getenv("GE_D193A_CHR");
+        d193a_mode = PORT_GETENV("GE_D193A") != NULL;
+        const char *o = PORT_GETENV("GE_D193A_CHR");
         d193a_only = o ? atoi(o) : -1;
     }
     if (!d193a_mode || model == NULL || chr->prop == NULL) return;
@@ -2593,7 +2593,7 @@ s32 chrTick(PropRecord *prop)
          * Revert this block once the experiment reports. */
         extern int d243mProbeActive(void);
         static int s_d243x2 = -1;
-        if (s_d243x2 < 0) { s_d243x2 = getenv("GE_D243X2") != NULL; }
+        if (s_d243x2 < 0) { s_d243x2 = PORT_GETENV("GE_D243X2") != NULL; }
         d243x2Active = s_d243x2 && d243mProbeActive();
         d243x2SavedPos = prop->pos;
 #endif
@@ -2851,7 +2851,7 @@ after_position_update:
             static RenderPosView s_d243x4Snap[128];
             static s16 s_d243x4Count = 0;
             static u32 s_d243x4LastEpoch = 0;
-            if (s_d243x4 < 0) { s_d243x4 = getenv("GE_D243X4") != NULL; }
+            if (s_d243x4 < 0) { s_d243x4 = PORT_GETENV("GE_D243X4") != NULL; }
             {
                 int active = s_d243x4 && d243mProbeActive();
                 u32 epoch = d243GetTeleportEpoch();

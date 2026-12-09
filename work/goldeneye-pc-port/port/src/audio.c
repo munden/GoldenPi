@@ -81,7 +81,7 @@ static int d204OldMode(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        cached = getenv("GE_D204_OLD") ? 1 : 0;
+        cached = PORT_GETENV("GE_D204_OLD") ? 1 : 0;
         if (cached) queueLimit = 8192;
     }
     return cached;
@@ -186,7 +186,7 @@ void audioSetNextBuffer(const s16 *buf, u32 len)
 {
     if (!s_audioDumpChecked) {
         s_audioDumpChecked = 1;
-        if (getenv("GE_AUDIODUMP")) {
+        if (PORT_GETENV("GE_AUDIODUMP")) {
             s_audioDumpFile = fopen("audiodump.raw", "wb");
         }
     }
@@ -213,7 +213,7 @@ void audioSetNextBuffer(const s16 *buf, u32 len)
      * unbuffered per-opcode log slows the process enough to starve the audio
      * thread on its own (that artifact is what M-63 measured as "13 % of
      * real time"; see docs/dev/findings.md D204). Remove once D204 closes. */
-    if (getenv("GE_D204")) {
+    if (PORT_GETENV("GE_D204")) {
         static u64 startUs = 0, nextReportUs = 0, produced = 0;
         static u32 maxLen = 0;
         u64 now = sysGetMicroseconds();
@@ -264,7 +264,7 @@ void audioSetNextBuffer(const s16 *buf, u32 len)
      * peak/RMS reading of *this* buffer into the SAME file/lock
      * (geTracePrintf) so the two can be correlated by line order without
      * per-line timestamps. Remove once D77 closes. */
-    if (buf && len && getenv("GE_AUDIOTRACE")) {
+    if (buf && len && PORT_GETENV("GE_AUDIOTRACE")) {
         static u64 lastReportUs = 0;
         u64 now = sysGetMicroseconds();
         if (now - lastReportUs >= 1000000ull) {
@@ -293,7 +293,7 @@ void audioSetNextBuffer(const s16 *buf, u32 len)
      * baseline after quiet sections, is the voice-leak signature; q pinning at
      * queueLimit with drop climbing is the overproduction/queue signature.
      * Cheap (one locked list walk per 5 s) -- safe for a full playtest. */
-    if (getenv("GE_D322")) {
+    if (PORT_GETENV("GE_D322")) {
         static u64 d322StartUs = 0, d322NextUs = 0;
         extern void sndD322PoolSummary(s32 *, s32 *, s32 *, s32 *, s32 *, s32 *);
         u64 now = sysGetMicroseconds();

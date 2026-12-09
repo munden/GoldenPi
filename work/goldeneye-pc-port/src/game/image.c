@@ -265,7 +265,7 @@ s32 texInflateZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct texpoo
      * SAME palette[0] -- if not, the divergence is upstream of texInflateZlib
      * (ROM offset table / bitstream source), not the runtime TLUT-address
      * math (already ruled out, see findings.md D217 M-89). */
-    if (getenv("GE_D217TEX"))
+    if (PORT_GETENV("GE_D217TEX"))
         osSyncPrintf("D217TEX texnum=%d format=%d numcolours=%d pal0=%04x pal1=%04x\n",
                      (int)arg4->rightpos->texturenum, (int)format, (int)numcolours,
                      (unsigned)palette[0], (unsigned)(numcolours > 1 ? palette[1] : 0));
@@ -965,7 +965,7 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
          * cross-reference any suspect texture's format/compmethod against the
          * offline ROM census (scratch/d219_census.txt) without a texnum-range
          * filter. No behavior change -- print only. */
-        if (getenv("GE_D219RAW") && format <= TEXFORMAT_IA16)
+        if (PORT_GETENV("GE_D219RAW") && format <= TEXFORMAT_IA16)
         {
             osSyncPrintf("D219RAW texnum=%d format=%d width=%d height=%d compmethod=%d i=%d\n",
                          (int)g_TexNumToLoad, (int)format, (int)width, (int)height, (int)compmethod, (int)i);
@@ -1071,7 +1071,7 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
          * pool (post-PORT_PIXEL16, i.e. byte-swapped on PORT for the 16-bit
          * family -- the bytes import_texture_rgba16/ia16 read back). Covers
          * every 16-bit wide-pixel format, no texnum filter. Diagnostic-only. */
-        if (getenv("GE_D219RAW") &&
+        if (PORT_GETENV("GE_D219RAW") &&
             (format == TEXFORMAT_RGBA16 || format == TEXFORMAT_RGB15 || format == TEXFORMAT_IA16))
         {
             u16 *p16 = (u16 *)&dst[totalbytesout];
@@ -2553,7 +2553,7 @@ void texLoad(s32 *updateword, struct texpool *pool)
         {
 #ifdef PORT
             /* TEMP D66: catch oversized texLoad ROM reads. */
-            if (getenv("GE_D63"))
+            if (PORT_GETENV("GE_D63"))
                 osSyncPrintf("D66 texLoad texnum=%d thisoff=%08x nextoff=%08x size=%08x compbuf=%p\n",
                              g_TexNumToLoad, thisoffset, nextoffset,
                              (unsigned)(((u32)(nextoffset - thisoffset) + 0x1f) >> 4 << 4),
@@ -2579,7 +2579,7 @@ void texLoad(s32 *updateword, struct texpool *pool)
 #if defined(PORT)
                 /* D85: env-gated -- a room rendering with placeholder textures
                  * usually means the stage pool filled up here. */
-                if (getenv("GE_D85TEX"))
+                if (PORT_GETENV("GE_D85TEX"))
                     osSyncPrintf("D85TEX texLoad pool-full texnum=%d iszlib=%d free=%d\n",
                                  (int)g_TexNumToLoad, (int)iszlib, (int)texFreeBytesInBuffer(pool));
 #endif

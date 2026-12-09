@@ -122,7 +122,7 @@ Model *modelmgrInstantiateModel(ModelFileHeader *header)
     if (model != NULL) 
     {
 #ifdef PORT /* TEMP D51 */
-        if (getenv("GE_D51")) {
+        if (PORT_GETENV("GE_D51")) {
             static FILE *f = NULL;
             if (!f) { f = fopen("d52rw.log", "a"); setvbuf(f, NULL, _IONBF, 0); }
             fprintf(f, "INST model=%p header=%p numRecords=%d rwdata=%p rwdatalen=%d lvreset=%d\n",
@@ -224,7 +224,7 @@ Model *modelmgrInstantiateModelWithAnim(ModelFileHeader *modelFileHeader)
         }
 #endif
 #ifdef PORT /* TEMP D56: log slot-scan outcome incl. failure */
-        if (getenv("GE_D56")) {
+        if (PORT_GETENV("GE_D56")) {
             fprintf(stderr, "[D56] animInstantiate header=%p numRecords=%d maxslots=%d newModel=%p\n",
                     (void *)modelFileHeader, modelFileHeader->numRecords,
                     g_MaxAnimModelSlots, (void *)newModel);
@@ -241,7 +241,7 @@ Model *modelmgrInstantiateModelWithAnim(ModelFileHeader *modelFileHeader)
     if (newModel != NULL) 
     {
 #ifdef PORT /* TEMP D51 */
-        if (getenv("GE_D51")) {
+        if (PORT_GETENV("GE_D51")) {
             static FILE *f = NULL;
             if (!f) { f = fopen("d52rw.log", "a"); setvbuf(f, NULL, _IONBF, 0); }
             fprintf(f, "INSTA model=%p header=%p numRecords=%d rwdatas=%p rwdatalen=%d lvreset=%d\n",
@@ -541,7 +541,7 @@ union ModelRwData* modelGetNodeRwData(Model *Objinst, ModelNode *root)
 
 #ifdef PORT
     /* TEMP D51: trace rwdata pool addressing */
-    if (getenv("GE_D51")) {
+    if (PORT_GETENV("GE_D51")) {
         static FILE *f = NULL;
         if (!f) { f = fopen("d52rw.log", "a"); setvbuf(f, NULL, _IONBF, 0); }
         fprintf(f, "GND obj=%p datas=%p idx=%d rwdatalen=%d op=%d data=%p res=%p\n",
@@ -827,7 +827,7 @@ void modelSetScale(Model *objinst, f32 scale)
 {
 #ifdef PORT /* TEMP D56: identify the crashing caller */
     static int d56count = 0;
-    if (getenv("GE_D56")) {
+    if (PORT_GETENV("GE_D56")) {
         fprintf(stderr, "[D56] modelSetScale #%d objinst=%p scale=%.4f ret=%p\n",
                 d56count++, (void *)objinst, scale,
                 __builtin_return_address(0));
@@ -1139,7 +1139,7 @@ f32 sub_GAME_7F06D3F4(s32 jointnum, s32 flip, ModelSkeleton *skeleton, ModelAnim
     {
         static int d193b = -1;
         static unsigned d193b_n = 0;
-        if (d193b < 0) d193b = getenv("GE_D193B") != NULL;
+        if (d193b < 0) d193b = PORT_GETENV("GE_D193B") != NULL;
         if (d193b && (d193b_n++ % 97) == 0) {
             s32 base = flip ? skeleton->Joints[jointnum].mtxB
                             : skeleton->Joints[jointnum].mtxA;
@@ -4591,7 +4591,7 @@ void modelRenderNodeGundl(ModelRenderData* renderdata, ModelNode* arg1)
 
 #if defined(PORT)
         /* TEMP D63: log Primary/Secondary before emit (env GE_D63=1) */
-        if (getenv("GE_D63") && ((renderdata->flags & 1) && rodata->Primary))
+        if (PORT_GETENV("GE_D63") && ((renderdata->flags & 1) && rodata->Primary))
             osSyncPrintf("D63 modelRenderNodeGundl Primary=%p Secondary=%p BaseAddr=%p ModelType=%d\n",
                          (void *)rodata->Primary, (void *)rodata->Secondary,
                          (void *)rodata->BaseAddr, (int)rodata->ModelType);
@@ -6546,7 +6546,7 @@ void modelInitRwData(Model *model, ModelNode *startnode)
     while (node)
     {
 #if defined(PORT) /* TEMP D86: trace node walk to catch the bad pointer before deref */
-        if (getenv("GE_D86")) {
+        if (PORT_GETENV("GE_D86")) {
             fprintf(stderr, "[D86] modelInitRwData model=%p header=%p node=%p\n",
                     (void *)model, (void *)(model ? model->obj : NULL), (void *)node);
             fflush(stderr);

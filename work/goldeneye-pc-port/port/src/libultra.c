@@ -337,10 +337,10 @@ void portKernelInit(void)
 
     /* GE_DETERM=1: seed so the first waitForNextFrame() computes exactly
      * (quantum + 387937) / quantum == 1 tick, per the §D117 design. */
-    g_determEnabled = getenv("GE_DETERM") != NULL;
+    g_determEnabled = PORT_GETENV("GE_DETERM") != NULL;
     if (g_determEnabled) {
         g_determTicks = g_determQuantum;
-        g_determTraceEnabled = getenv("GE_DETERM_TRACE") != NULL;
+        g_determTraceEnabled = PORT_GETENV("GE_DETERM_TRACE") != NULL;
         sysLogPrintf(LOG_NOTE,
             "GE_DETERM=1: fixed-tick deterministic mode (test-only, "
             "quantum=%u) -- osGetCount() is now frame-locked, not wall-clock",
@@ -617,7 +617,7 @@ static void d62log(const char *op, OSMesgQueue *mq, OSMesg msg)
 {
     if (!s_d62opened) {
         s_d62opened = 1;
-        if (getenv("GE_D62"))
+        if (PORT_GETENV("GE_D62"))
             s_d62log = fopen("d62mesg.log", "w");
     }
     if (s_d62log) {
@@ -636,7 +636,7 @@ s32 osSendMesg(OSMesgQueue *mq, OSMesg msg, s32 flag)
     PortQueue *pq = portQueueGet(mq);
     d62log("SEND", mq, msg); /* TEMP D62 */
     /* TEMP D51: watch sends to the 32-slot queues (sched cmdQ + client Qs) */
-    if (getenv("GE_D51") && mq->msgCount == 32 && !(g_viRetraceMQ && mq == g_viRetraceMQ)) {
+    if (PORT_GETENV("GE_D51") && mq->msgCount == 32 && !(g_viRetraceMQ && mq == g_viRetraceMQ)) {
         void *ra = __builtin_return_address(0);
         sysLogPrintf(LOG_NOTE, "D51 send32 mq=%p from %p msg=%p valid=%d/%d",
                      (void *)mq, ra, (void *)msg, mq->validCount, mq->msgCount);
@@ -661,7 +661,7 @@ s32 osSendMesg(OSMesgQueue *mq, OSMesg msg, s32 flag)
  * message object's .type field was clobbered. */
 extern OSMesgQueue gfxFrameMsgQ; /* src/init.c */
 static void d60logRecv(OSMesgQueue *mq, OSMesg m) {
-    if (mq != &gfxFrameMsgQ || !getenv("GE_D60")) return;
+    if (mq != &gfxFrameMsgQ || !PORT_GETENV("GE_D60")) return;
     static uint64_t n = 0;
     const u16 type = *(const u16 *)m; /* OSScMsg.type */
     if (n < 20 || (n % 300) == 0 || (type != 1 && type != 4))
@@ -914,7 +914,7 @@ extern uint32_t  pcmodelsTotalSize(void);
 extern uintptr_t pccgSidecarBase(void);
 extern uint32_t  pccgTotalSize(void);
 static void d60logSidecarRead(u32 srcPA, void *dstVA, u32 size) {
-    if (!getenv("GE_D60")) return;
+    if (!PORT_GETENV("GE_D60")) return;
     uintptr_t base = pcmodelsSidecarBase();
     if (base && srcPA >= base && srcPA < base + pcmodelsTotalSize()) {
         sysLogPrintf(LOG_NOTE, "D60 sidecar read off=%llu size=0x%X dst=%p",
@@ -982,7 +982,7 @@ static void piServiceDma(s32 direction, u32 srcPA, void *dstVA, u32 size)
          * the game-side caller can be symbolicated offline. */
         /* TEMP D61: log every ROM read (dst/src/size). The last line before
          * a crash identifies the culprit; dst symbolizes offline via nm. */
-        if (!s_d61opened && getenv("GE_D61")) {
+        if (!s_d61opened && PORT_GETENV("GE_D61")) {
             s_d61log = fopen("d61dma.log", "w");
             s_d61opened = 1;
         }

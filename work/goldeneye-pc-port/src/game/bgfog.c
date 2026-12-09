@@ -481,7 +481,7 @@ void fogLoadLevelEnvironment(s32 level_id, s32 arg1)
             fogLoadCurrentEnvironment(g_EnvironmentFoundp);
 
 #ifdef PORT
-            if (getenv("GE_D176"))
+            if (PORT_GETENV("GE_D176"))
                 fprintf(stderr, "D176 fog: matched fog_tables Id=%d (level_id=%d np=%d) "
                         "Sky.Clouds=%d Sky.RGB=%d,%d,%d sizeof(EnvironmentRecord)=%d\n",
                         phi_v1->Id, level_id, num_players, phi_v1->Sky.Clouds,
@@ -493,7 +493,7 @@ void fogLoadLevelEnvironment(s32 level_id, s32 arg1)
     }
 
 #ifdef PORT
-    if (getenv("GE_D176"))
+    if (PORT_GETENV("GE_D176"))
         fprintf(stderr, "D176 fog: NO fog_tables match for level_id=%d (np=%d) -> fogless fallback\n",
                 level_id, num_players);
 #endif

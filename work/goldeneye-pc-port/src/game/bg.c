@@ -656,7 +656,7 @@ Gfx *sub_GAME_7F0B3C8C(Gfx *gdl)
                 /* TEMP D104: room render-pass geometry-visibility probe. */
                 {
                     static s32 d104c = 0;
-                    if (getenv("GE_D104") && (d104c++ % 600) == 0 && d104c < 12000) {
+                    if (PORT_GETENV("GE_D104") && (d104c++ % 600) == 0 && d104c < 12000) {
                         s32 rr;
                         osSyncPrintf("D104 tick=%d curRoom=%d roomsDrawn=%d budget=%d :",
                             d104c, (s32)g_CurrentPlayer->curRoomIndex,
@@ -2439,7 +2439,7 @@ s32 bgLoadRoomVtxData(s32 roomnum, u8 *dst, s32 len)
      * vertex in the whole table goes above the low ceiling, regardless of
      * where the camera is). Zero cost unset. Remove once D236 pass 16
      * concludes. */
-    if (getenv("GE_D236RAW")) {
+    if (PORT_GETENV("GE_D236RAW")) {
         s32 vtxCount = result / (s32)sizeof(Vtx);
         s32 vi;
         u32 buckets[5] = {0, 0, 0, 0, 0}; /* 0 / 1-36 / 37-100 / 101-200 / 201-255 */
@@ -2513,7 +2513,7 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
     obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, scratch, fileoffset, size);
 
 #if defined(PORT)
-    if (getenv("GE_D69BB")) {
+    if (PORT_GETENV("GE_D69BB")) {
         osSyncPrintf("D69bb primGdl room=%d fileoffset=%08x size=%d "
                      "compbytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
                      roomnum, (unsigned)fileoffset, (int)size,
@@ -2532,7 +2532,7 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
 #endif
 
 #if defined(PORT)
-    if (getenv("GE_D69BB")) {
+    if (PORT_GETENV("GE_D69BB")) {
         osSyncPrintf("D69bb primGdl room=%d expanded=%d dstbytes="
                      "%02x%02x%02x%02x%02x%02x%02x%02x\n",
                      roomnum, (int)expanded_size,
@@ -2563,7 +2563,7 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
 
 #if defined(PORT)
     /* TEMP D85: dump the post-texLoadFromGdl primary GDL command stream. */
-    if (getenv("GE_D85DUMP")) {
+    if (PORT_GETENV("GE_D85DUMP")) {
         Gfx *g = (Gfx *)dst;
         s32 k;
         osSyncPrintf("D85DUMP room=%d dst=%p size=%d\n", roomnum, (void *)dst, (int)size);
@@ -2578,7 +2578,7 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
 
 #if defined(PORT)
     /* TEMP D63: log primary GDL load result (env GE_D63=1) */
-    if (getenv("GE_D63")) {
+    if (PORT_GETENV("GE_D63")) {
         u32 *w = (u32 *)dst;
         osSyncPrintf("D63 bgLoadRoomPrimaryGdl room=%d dst=%p expanded=%d final=%d w0..3=(%08x,%08x,%08x,%08x)\n",
                      roomnum, (void *)dst, (int)expanded_size, (int)size,
@@ -2957,7 +2957,7 @@ Gfx *bgRenderRoomPrimary(Gfx *gdl, s32 room_index)
 
 #if defined(PORT)
             /* TEMP D63: log primary GDL at render time (env GE_D63=1) */
-            if (getenv("GE_D63")) {
+            if (PORT_GETENV("GE_D63")) {
                 u32 *w = (u32 *)g_BgRoomInfo[room_index].ptr_expanded_mapping_info;
                 osSyncPrintf("D63 bgRenderRoomPrimary room=%d ptr=%p usize=%d w0..3=(%08x,%08x,%08x,%08x)\n",
                              room_index, (void *)g_BgRoomInfo[room_index].ptr_expanded_mapping_info,
@@ -3002,7 +3002,7 @@ Gfx *bgRenderRoomSecondary(Gfx *gdl, s32 room_index)
 
 #if defined(PORT)
             /* TEMP D63: log secondary GDL at render time (env GE_D63=1) */
-            if (getenv("GE_D63")) {
+            if (PORT_GETENV("GE_D63")) {
                 u32 *w = (u32 *)g_BgRoomInfo[room_index].ptr_secondary_expanded_mapping_info;
                 osSyncPrintf("D63 bgRenderRoomSecondary room=%d ptr=%p usize=%d w0..3=(%08x,%08x,%08x,%08x)\n",
                              room_index, (void *)g_BgRoomInfo[room_index].ptr_secondary_expanded_mapping_info,
@@ -3069,7 +3069,7 @@ void bgBuildRoomVtxBounds(s32 roomID)
 
 #if defined(PORT)
     /* TEMP D69: log the vtx-bounds walk (env GE_D69BB=1) */
-    if (getenv("GE_D69BB")) {
+    if (PORT_GETENV("GE_D69BB")) {
         osSyncPrintf("D69bb room=%d gdl=%p vertices=%p usizePrim=%d usizePts=%d\n",
                      roomID, (void *)gdl, (void *)vertices,
                      (int)g_BgRoomInfo[roomID].usize_primary_DL_binary,
@@ -3485,7 +3485,7 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
     {
         static s32 d154_calls = 0;
         d154_calls++;
-        if (d154_calls <= 64 && getenv("GE_D154")) {
+        if (d154_calls <= 64 && PORT_GETENV("GE_D154")) {
             osSyncPrintf("D154 call#%d room=%d gdlidx=%d vtxoff=%d op=%d hdr w0=%08x w1=%08x\n",
                          d154_calls, (int)roomnum, (int)point->gdlindex, (int)vtxoff,
                          (int)op, (unsigned)(u32)gdl[-1].words.w0, (unsigned)(u32)gdl[-1].words.w1);
@@ -3514,7 +3514,7 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                 idx[2] = (((u8 *) gdl)[7] / 10) - vtxoff;
 #endif
 #ifdef PORT
-                if (getenv("GE_D154"))
+                if (PORT_GETENV("GE_D154"))
                     osSyncPrintf("D154   TRI1 w1=%08x idx=%d,%d,%d\n",
                                  (unsigned)(u32)gdl->words.w1, (int)idx[0], (int)idx[1], (int)idx[2]);
 #endif
@@ -3699,7 +3699,7 @@ bool bgTestRayIntersectionInRoom(coord3d *from, coord3d *to, coord3d *dir, RoomV
                         }
 #endif
 #ifdef PORT
-                        if (getenv("GE_D154"))
+                        if (PORT_GETENV("GE_D154"))
                             osSyncPrintf("D154   TRI4 s2=%d w0=%08x w1=%08x idx2=%d,%d,%d\n",
                                          (int)s2, (unsigned)(u32)gdl->words.w0, (unsigned)(u32)gdl->words.w1,
                                          (int)idx2[0], (int)idx2[1], (int)idx2[2]);

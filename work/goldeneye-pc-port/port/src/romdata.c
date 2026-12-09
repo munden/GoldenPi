@@ -940,7 +940,7 @@ static void afFixupEnvelope(struct afCtx *c, u32 o)
      * SOUND_FLAG_LOOPED, and a looped sound never releases its voice on its
      * own. Print the SOURCE ROM bytes so genuine data can be told from a
      * conversion artifact. Remove once root-caused. */
-    if (getenv("GE_KEYMAPDUMP")) {
+    if (PORT_GETENV("GE_KEYMAPDUMP")) {
         sysLogPrintf(LOG_NOTE,
             "ENVSRC src@0x%06X -> img@0x%06X : raw=%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X "
             "attack=%d decay=%d release=%d",
@@ -1020,7 +1020,7 @@ static void afFixupSound(struct afCtx *c, u32 o)
                 /* D202/M-65 diag (temporary): print the SOURCE ROM bytes of
                  * every ALKeyMap, so "the game sees zeros" can be separated
                  * from "the ROM holds zeros". Remove once root-caused. */
-                if (getenv("GE_KEYMAPDUMP")) {
+                if (PORT_GETENV("GE_KEYMAPDUMP")) {
                     sysLogPrintf(LOG_NOTE,
                         "KEYMAP src@0x%06X -> img@0x%06X : velMin=%u velMax=%u "
                         "keyMin=%u keyMax=0x%02X keyBase=%u detune=%d",
@@ -1068,7 +1068,7 @@ static void afFixupInst(struct afCtx *c, u32 o)
          * SOUND_FLAG_LOOPED (and therefore un-releasable without an owner),
          * so this says whether that flag is genuine ROM data for a given
          * index or a conversion artifact. Remove once root-caused. */
-        if (getenv("GE_BANKDUMP") && soff && soff + 12 <= c->srcSize) {
+        if (PORT_GETENV("GE_BANKDUMP") && soff && soff + 12 <= c->srcSize) {
             u32 env = afRd32(c, soff);
             u32 km  = afRd32(c, soff + 4);
             sysLogPrintf(LOG_NOTE,

@@ -516,7 +516,7 @@ static void overlayInit(void)
         }
     }
 
-    const char *e = getenv("GE_OPTIONSOVERLAY");
+    const char *e = PORT_GETENV("GE_OPTIONSOVERLAY");
     if (e && atoi(e) != 0) {
         s_open = 1;
         sysLogPrintf(LOG_INFO, "optionsoverlay: auto-opened (GE_OPTIONSOVERLAY)");

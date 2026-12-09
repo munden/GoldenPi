@@ -279,7 +279,7 @@ void stanBuildRoomData(void)
 
 #if defined(PORT)
     /* TEMP D69: log the tile walk (env GE_D69STAN=1) */
-    if (getenv("GE_D69STAN")) {
+    if (PORT_GETENV("GE_D69STAN")) {
         osSyncPrintf("D69stan start tile=%p firstroom_raw=%p\n",
                      (void *)tile, (void *)stan_prefix->ptr_firstroom);
     }
@@ -289,7 +289,7 @@ void stanBuildRoomData(void)
     {
 #if defined(PORT)
         /* TEMP D69: log the tile walk (env GE_D69STAN=1) */
-        if (getenv("GE_D69STAN")) {
+        if (PORT_GETENV("GE_D69STAN")) {
             static s32 s_n = 0;
             s32 pc = tile->tail.hdrTail.pointCount & 0xf;
             if (s_n < 20 || pc == 0 || list_of_tilesizes[pc] == 0)
@@ -3151,7 +3151,7 @@ struct StandTilePoint *stanMatchTileName(char *id)
     tile = stan_prefix->ptr_firstroom;
 
 #ifdef PORT
-    if (getenv("GE_D88")) {
+    if (PORT_GETENV("GE_D88")) {
         s32 iters = 0;
         StandTilePoint *t0 = tile;
         fprintf(stderr, "D88 stanMatchTileName id=%s hi=%04x lo=%02x stan_prefix=%p firstroom=%p\n",

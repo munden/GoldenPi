@@ -140,7 +140,7 @@ void d318WatchdogTick(void)
 
     if (s_enabled < 0)
     {
-        const char *e = getenv("GE_D318W");
+        const char *e = PORT_GETENV("GE_D318W");
 
         s_enabled = (e && e[0] == '0') ? 0 : 1;
     }
@@ -252,7 +252,7 @@ void d318TimelineTick(void)
 
         if (s_seedArmed)
         {
-            const char *e = getenv("GE_RSEED_LV");
+            const char *e = PORT_GETENV("GE_RSEED_LV");
 
             s_seedArmed = 0;
             if (e && e[0])
@@ -290,7 +290,7 @@ void d318TimelineTick(void)
 
     if (s_on < 0)
     {
-        const char *e = getenv("GE_D318T");
+        const char *e = PORT_GETENV("GE_D318T");
 
         s_on = (e && e[0] == '1') ? 1 : 0;
     }

@@ -577,7 +577,7 @@ void bossMainloop(void)
                             // path (D243). Unset (default) reproduces the #ifndef DEBUGMENU
                             // behavior below exactly -- no behavior change.
                             static int ge_debugmenu = -1;
-                            if (ge_debugmenu < 0) ge_debugmenu = getenv("GE_DEBUGMENU") != NULL;
+                            if (ge_debugmenu < 0) ge_debugmenu = PORT_GETENV("GE_DEBUGMENU") != NULL;
                             if (ge_debugmenu && (g_BossIsDebugMenuOpen || joyGetButtons(0, U_CBUTTONS | D_CBUTTONS) == (U_CBUTTONS | D_CBUTTONS))) {
                                 joyStickXPos = joyGetStickX(0);
                                 joyStickYPos = joyGetStickY(0);
@@ -641,7 +641,7 @@ void bossMainloop(void)
                                 static OSTime d250Sum = 0, d250WallStart = 0;
                                 static int d250N = 0;
                                 OSTime d250T0 = 0;
-                                if (gd250 < 0) gd250 = getenv("GE_D250") != NULL;
+                                if (gd250 < 0) gd250 = PORT_GETENV("GE_D250") != NULL;
                                 if (gd250) d250T0 = osGetTime();
 #endif
                             gdl = lvlRender(gdl);
@@ -820,12 +820,12 @@ void bossReturnTitleStage(void) {
     objectivestatusDisableStatusDisplay();
 #endif
 #ifdef PORT
-    if (getenv("GE_D160")) {
+    if (PORT_GETENV("GE_D160")) {
         osSyncPrintf("D160: bossReturnTitleStage ENTER stage=%d allComplete=%d caller=%p\n",
                      (int)bossGetStageNum(), (int)objectiveIsAllComplete(),
                      __builtin_return_address(0));
     }
-    if (getenv("GE_SAVELOG")) {
+    if (PORT_GETENV("GE_SAVELOG")) {
         extern int g_savelogObjOnce;
         g_savelogObjOnce = 1;
         osSyncPrintf("SAVELOG: bossReturnTitleStage stage=%d objectiveIsAllComplete=%d\n",

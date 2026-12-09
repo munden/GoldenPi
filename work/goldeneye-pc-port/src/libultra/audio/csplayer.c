@@ -461,7 +461,7 @@ static void __CSPHandleMIDIMsg(ALCSPlayer *seqp, ALEvent *event)
                 
                 alSynAllocVoice(seqp->drvr, voice, &config);
 #ifdef PORT
-                if (getenv("GE_AUDIOTRACE"))
+                if (PORT_GETENV("GE_AUDIOTRACE"))
                     geTracePrintf("audiotrace.log", "[MUSICNOTE] csp=%p key=%d vel=%d\n",
                                   (void *)seqp, (int)key, (int)vel);
 #endif

@@ -98,7 +98,7 @@ void alEvtqPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta)
          * event post, a real per-item hot path, unlike the sibling probes'
          * one-shot init/load call sites. */
         static int s_audiotrace = -1;
-        if (s_audiotrace < 0) s_audiotrace = getenv("GE_AUDIOTRACE") != NULL;
+        if (s_audiotrace < 0) s_audiotrace = PORT_GETENV("GE_AUDIOTRACE") != NULL;
         if (s_audiotrace) {
             geTracePrintf("audiotrace.log", "[EVTQ-DROP] evtq=%p type=%d state=%p delta=%d\n",
                     (void *)evtq, (int)evt->type,

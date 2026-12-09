@@ -1411,13 +1411,13 @@ u32 frontCheckCursorOnNextTab(void)
  * with the word at base+0x200 (the gun-barrel sub-DL slot) before/after. */
 static void d63MenuProbe(const char *menu)
 {
-    if (!getenv("GE_D63") || !ptr_logo_and_walletbond_DL) return;
+    if (!PORT_GETENV("GE_D63") || !ptr_logo_and_walletbond_DL) return;
     u32 before = *(u32 *)(ptr_logo_and_walletbond_DL + 0x200);
     osSyncPrintf("D63 menu init %s: base=%p word@+0x200 before=%08x\n", menu, (void *)ptr_logo_and_walletbond_DL, before);
 }
 static void d63MenuProbeAfter(const char *menu)
 {
-    if (!getenv("GE_D63") || !ptr_logo_and_walletbond_DL) return;
+    if (!PORT_GETENV("GE_D63") || !ptr_logo_and_walletbond_DL) return;
     u32 after = *(u32 *)(ptr_logo_and_walletbond_DL + 0x200);
     osSyncPrintf("D63 menu init %s: word@+0x200 after=%08x\n", menu, after);
 }
@@ -6673,7 +6673,7 @@ void load_briefing_text_for_stage(void)
      * and the objective/briefing text renders blank (D143).  Decode in
      * place, mirroring langFixupLoadedBank() in language.c. */
     if (ptrbriefingdata) {
-        if (getenv("GE_D178")) {
+        if (PORT_GETENV("GE_D178")) {
             const u16 *w = (const u16 *)ptrbriefingdata;
             fprintf(stderr, "D178 %s raw brief=%04x,%04x,%04x,%04x obj0=%04x/%04x obj3=%04x/%04x seldiff=%d\n",
                     (const char *)mission_folder_setup_entries[briefingpage].briefing_name_ptr,
@@ -6681,7 +6681,7 @@ void load_briefing_text_for_stage(void)
                     (int)selected_difficulty);
         }
         romdataFixupBriefing((u8 *)ptrbriefingdata);
-        if (getenv("GE_D178")) {
+        if (PORT_GETENV("GE_D178")) {
             const u16 *w = (const u16 *)ptrbriefingdata;
             fprintf(stderr, "D178 %s fix brief=%04x,%04x,%04x,%04x obj0=%04x/%04x obj3=%04x/%04x\n",
                     (const char *)mission_folder_setup_entries[briefingpage].briefing_name_ptr,
@@ -7929,7 +7929,7 @@ void init_menu18_displaycast(void)
     head = intro_char_table[intro_character_index].head;
 #ifdef PORT
     /* TEMP D64: dump the live cast-table entry (suspected .data clobber). */
-    if (getenv("GE_D63")) {
+    if (PORT_GETENV("GE_D63")) {
         const u32 *e = (const u32 *)&intro_char_table[intro_character_index];
         osSyncPrintf("D64 cast-table idx=%d body=%d head=%08x raw=[%08x %08x %08x %08x %08x]\n",
                      (int)intro_character_index, (int)body, (unsigned)head,
@@ -8004,7 +8004,7 @@ void init_menu18_displaycast(void)
 
 #ifdef PORT
     /* TEMP D64: dump head/body/index state right before the wild access. */
-    if (getenv("GE_D63")) {
+    if (PORT_GETENV("GE_D63")) {
         extern u32 num_male_heads, num_female_heads;
         osSyncPrintf("D64 pre-citem idx=%d body=%d head=%08x nmh=%u nfh=%u\n",
                      (int)intro_character_index, (int)body, (unsigned)head,
@@ -8198,7 +8198,7 @@ void interface_menu18_displaycast(void)
         f = intro_character_index;
 #ifdef PORT
         /* TEMP D65: trace the cast-end decision. */
-        if (getenv("GE_D63"))
+        if (PORT_GETENV("GE_D63"))
             osSyncPrintf("D65 cast-end f=%d body=%d\n", (int)f, (int)intro_char_table[f].body);
 #endif
         if (intro_char_table[f].body < 0)
@@ -8206,7 +8206,7 @@ void interface_menu18_displaycast(void)
             intro_character_index = 0;
             f = 0;
 #ifdef PORT
-            if (getenv("GE_D63"))
+            if (PORT_GETENV("GE_D63"))
                 osSyncPrintf("D65 cast-end RESET idx=0\n");
 #endif
         }
@@ -8214,7 +8214,7 @@ void interface_menu18_displaycast(void)
         if (intro_character_index > 0)
         {
 #ifdef PORT
-            if (getenv("GE_D63"))
+            if (PORT_GETENV("GE_D63"))
                 osSyncPrintf("D65 cast-end frontChangeMenu idx=%d\n", (int)intro_character_index);
 #endif
             frontChangeMenu(MENU_DISPLAY_CAST, 1);
@@ -8481,7 +8481,7 @@ Gfx *constructor_menu18_displaycast(Gfx *DL)
  
 #ifdef PORT
     /* TEMP D65: dump index state at the crashing langGet. */
-    if (getenv("GE_D63")) {
+    if (PORT_GETENV("GE_D63")) {
         int i65 = (int)intro_character_index;
         osSyncPrintf("D65 ctor idx=%d full=%d\n", i65, (int)full_actor_intro);
         if (i65 >= 0 && i65 <= 40) {
@@ -8843,7 +8843,7 @@ void menu_init(void)
      * D250: menu_init() runs ~once per frame during front-end states --
      * cache the getenv() rather than re-checking it every call. */
     static int s_d243 = -1;
-    if (s_d243 < 0) s_d243 = getenv("GE_D243") != NULL;
+    if (s_d243 < 0) s_d243 = PORT_GETENV("GE_D243") != NULL;
     if (s_d243) {
         g_d243FrameCounter++;
     }

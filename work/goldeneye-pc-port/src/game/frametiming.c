@@ -125,7 +125,7 @@ void waitForNextFrame(void) //maybe WaitForTick
    * small catch-up bound; after a hitch the sim just resumes at roughly
    * real-time pace, exactly as the console did when it dropped frames under
    * load. Timing-compensation class, cf. D117/D134. */
-  if (ft_d193 < 0) ft_d193 = getenv("GE_D193") != NULL;
+  if (ft_d193 < 0) ft_d193 = PORT_GETENV("GE_D193") != NULL;
   if (ft_d193) {
     u32 raw = nextFrameTime;
     if (raw > FRAMETIMING_PORT_MAX_CATCHUP) ft_d193_clamped++;

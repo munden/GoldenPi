@@ -13,7 +13,7 @@
 /* GE_SAVELOG=1: trace the campaign-unlock -> EEPROM write/validate chain
  * (progression not persisting across restart -- M-30). No logic change. */
 #include <stdlib.h>
-#define SAVELOG(...) do { if (getenv("GE_SAVELOG")) osSyncPrintf("SAVELOG: " __VA_ARGS__); } while (0)
+#define SAVELOG(...) do { if (PORT_GETENV("GE_SAVELOG")) osSyncPrintf("SAVELOG: " __VA_ARGS__); } while (0)
 #else
 #define SAVELOG(...) ((void)0)
 #endif
@@ -401,7 +401,7 @@ bool fileGetIsCheatUnlocked(save_data *save, s32 cheat)
      * shipped save). */
     {
         static int s_unlockAll = -1;
-        if (s_unlockAll < 0) s_unlockAll = getenv("GE_DEBUG_UNLOCKALL") != NULL;
+        if (s_unlockAll < 0) s_unlockAll = PORT_GETENV("GE_DEBUG_UNLOCKALL") != NULL;
         if (s_unlockAll) return TRUE;
     }
     /* D301 (github #87): callers (front.c mode-select cheat rows, file.c

@@ -66,7 +66,7 @@ static void randomDrawLog(void)
 
     if (s_on < 0)
     {
-        const char *e = getenv("GE_D318R");
+        const char *e = PORT_GETENV("GE_D318R");
         s_on = (e && e[0] == '1') ? 1 : 0;
     }
     if (s_on && s_n < MAXN)
@@ -131,7 +131,7 @@ void randomSetSeed(u32 seed)
      * virtual clock's pre-task advance count is still real-time dependent.
      * This pins it for determinism tests (E1) and N64 parity tests (E-B). */
     {
-        const char *e = getenv("GE_RSEED");
+        const char *e = PORT_GETENV("GE_RSEED");
 
         if (e && e[0])
         {
@@ -144,7 +144,7 @@ void randomSetSeed(u32 seed)
 #endif
     g_randomSeed = (u64)seed + 1;   /* daddiu $a0,$a0,1; sd $a0, g_randomSeed */
 #ifdef PORT
-    if (getenv("GE_D318R") != NULL)
+    if (PORT_GETENV("GE_D318R") != NULL)
         osSyncPrintf("D318R: SETSEED arg=%08x -> %016llx\n",
                      seed, (unsigned long long)g_randomSeed);
 #endif

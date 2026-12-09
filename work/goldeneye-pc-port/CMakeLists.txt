@@ -226,6 +226,9 @@ add_compile_options(
   -fwrapv
   -include "versioninfo.h"
 )
+# Cached getenv() for the GE_* probe gates (port/include/portenv.h). C only: the C++ fast3d
+# files cache their own probes.
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -include portenv.h")
 # The decompiled game code has a class of latent fixed-size stack-buffer
 # over/under-runs (e.g. stan.c sub_GAME_7F0B1DDC's tileStack, bondview2.c
 # bondviewCalcIntroSwirlCamera's pointbuf[10] indexed [-3..11]) that write a

@@ -274,7 +274,7 @@ Gfx *sub_GAME_7F007F30(Gfx *gdl, s32 count, Mtxf *matrix)
     {
         extern u8 *g_GfxMemPos;
         static int s_d75n = 0;
-        if (getenv("GE_D75") && s_d75n < 8) {
+        if (PORT_GETENV("GE_D75") && s_d75n < 8) {
             osSyncPrintf("D75 gb#%d chrMI=%p obj=%p nMtx=%d rp=%p | gunMI=%p obj=%p nMtx=%d rp=%p | mtxlist=%p gfxpos=%p o2p(rp_chr)=%08x\n",
                 s_d75n, chrModelInstance, chrModelInstance->obj,
                 (int)chrModelInstance->obj->numMatrices, chrModelInstance->render_pos,
@@ -624,7 +624,7 @@ void clearChrGunModelInstances(void)
 */
 Gfx *renderGunbarrelEyeIntroSequence (Gfx *gdl) {
 #ifdef PORT
-    if (getenv("GE_D63")) {
+    if (PORT_GETENV("GE_D63")) {
         static int n = 0;
         if ((++n % 200) == 1)
             osSyncPrintf("D63 gb-render call #%d mode=%d slot=%08x\n",
