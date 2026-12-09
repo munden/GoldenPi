@@ -217,15 +217,62 @@ static struct GfxClipParameters gfx_opengl_get_clip_parameters(void) {
     return { false, framebuffers[current_framebuffer].invert_y };
 }
 
+/* Vertex attribute shadow (enable flag + pointer per location) for the scene's VAO / global state.
+ * A program switch used to disable every attribute of the old program and re-enable + re-point every
+ * attribute of the new one (Dam: ~55 switches/frame, ~300 enable + ~300 disable + ~300 pointer calls).
+ * Now a switch only touches locations whose state really changes. The pointer's buffer is always
+ * opengl_vbo here (the few raw sites that bind another buffer call gl_attr_invalidate()). */
+#define GL_ATTR_SLOTS 16
+struct GlAttrShadow { signed char enabled; bool ptr_known; GLint size; GLsizei stride; uintptr_t off; };
+static GlAttrShadow gl_attr[GL_ATTR_SLOTS];
+static void gl_attr_invalidate(void) {
+    for (int i = 0; i < GL_ATTR_SLOTS; i++) {
+        gl_attr[i].enabled = -1;
+        gl_attr[i].ptr_known = false;
+    }
+}
+
 static void gfx_opengl_vertex_array_set_attribs(struct ShaderProgram* prg) {
     size_t num_floats = prg->num_floats;
     size_t pos = 0;
+    bool wanted[GL_ATTR_SLOTS] = {};
 
     for (int i = 0; i < prg->num_attribs; i++) {
-        if (prg->attrib_locations[i] >= 0) {
-            glEnableVertexAttribArray(prg->attrib_locations[i]);
-            glVertexAttribPointer(prg->attrib_locations[i], prg->attrib_sizes[i], GL_FLOAT, GL_FALSE,
-                                num_floats * sizeof(float), (void*)(pos * sizeof(float)));
+        const GLint loc = prg->attrib_locations[i];
+        if (loc >= 0 && loc < GL_ATTR_SLOTS) {
+            wanted[loc] = true;
+        }
+    }
+    /* switch off whatever the previous program left enabled and this one does not use */
+    for (int loc = 0; loc < GL_ATTR_SLOTS; loc++) {
+        if (!wanted[loc] && gl_attr[loc].enabled != 0) {
+            glDisableVertexAttribArray(loc);
+            gl_attr[loc].enabled = 0;
+        }
+    }
+    for (int i = 0; i < prg->num_attribs; i++) {
+        const GLint loc = prg->attrib_locations[i];
+        if (loc >= 0) {
+            const GLint size = prg->attrib_sizes[i];
+            const GLsizei stride = (GLsizei)(num_floats * sizeof(float));
+            const uintptr_t off = pos * sizeof(float);
+            if (loc >= GL_ATTR_SLOTS) {   /* never with the enforced <= 8 attribs; stay correct anyway */
+                glEnableVertexAttribArray(loc);
+                glVertexAttribPointer(loc, size, GL_FLOAT, GL_FALSE, stride, (void*)off);
+            } else {
+                GlAttrShadow& a = gl_attr[loc];
+                if (a.enabled != 1) {
+                    glEnableVertexAttribArray(loc);
+                    a.enabled = 1;
+                }
+                if (!a.ptr_known || a.size != size || a.stride != stride || a.off != off) {
+                    glVertexAttribPointer(loc, size, GL_FLOAT, GL_FALSE, stride, (void*)off);
+                    a.ptr_known = true;
+                    a.size = size;
+                    a.stride = stride;
+                    a.off = off;
+                }
+            }
         }
         pos += prg->attrib_sizes[i];
     }
@@ -270,14 +317,11 @@ static void gfx_opengl_set_uniforms(struct ShaderProgram* prg) {
     }
 }
 
+/* Intentionally empty: every unload is followed by a load (or by clear_shaders, which disables all
+ * arrays itself); gfx_opengl_vertex_array_set_attribs() disables exactly the locations the next
+ * program does not use, so an old program's arrays are never left enabled for a draw. */
 static void gfx_opengl_unload_shader(struct ShaderProgram* old_prg) {
-    if (old_prg != NULL) {
-        for (int i = 0; i < old_prg->num_attribs; i++) {
-            if (old_prg->attrib_locations[i] >= 0) {
-                glDisableVertexAttribArray(old_prg->attrib_locations[i]);
-            }
-        }
-    }
+    (void)old_prg;
 }
 
 static void gfx_opengl_load_shader(struct ShaderProgram* new_prg) {
@@ -1113,6 +1157,7 @@ static void gfx_opengl_clear_shaders(void) {
             glDisableVertexAttribArray(i);
         }
     }
+    gl_attr_invalidate();
     for (auto& pair : shader_program_pool) {
         glDeleteProgram(pair.second.opengl_program_id);
     }
@@ -1849,6 +1894,7 @@ static bool gl_off_init_scaler(void) {
     }
     /* ES 2.0 (no VAO): attribute arrays are global state, so none is touched here; end_scene sets them per frame */
     glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+    gl_attr_invalidate();
     gl_off.prog = prog;
     return true;
 }
@@ -2073,6 +2119,7 @@ static void gfx_opengl_end_scene(void) {
     glActiveTexture((GLenum)act);
     glUseProgram(prg ? prg->opengl_program_id : 0);
     if (!opengl_vao && prg) {
+        gl_attr_invalidate();   /* the raw code above/below changed arrays and the bound buffer */
         gfx_opengl_vertex_array_set_attribs(prg);   /* re-enable + re-point at opengl_vbo (bound above) */
     }
     if (gl_last_vp[0] >= 0) {
