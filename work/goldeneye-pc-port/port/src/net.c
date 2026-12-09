@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include <SDL.h>
 
@@ -23,6 +24,10 @@ static uint32_t fnv1a(uint32_t h, const char *s)
 
 uint32_t netBuildId(void)
 {
+    {   /* dev: force the same id on builds that differ only in toolchain/arch (mixed x86/arm64 test) */
+        const char *e = getenv("GE_NETBUILDID");
+        if (e && *e) return (uint32_t)strtoul(e, NULL, 16) | 1u;
+    }
     uint32_t h = 2166136261u;
     h = fnv1a(h, GE007_VERSION_HASH);
     h = fnv1a(h, "|");

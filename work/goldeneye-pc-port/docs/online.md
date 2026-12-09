@@ -73,6 +73,18 @@ Teams, flag tag and the other scenarios are not offered.
   `GE_NETMENU=1` jumps to the lobby screens, `2` to the mode select.
 * `tools_pc/net/mptest.sh`: offline split screen with scripted pads (no network).
 
+## Builds
+
+Everybody in a lobby must run the same build (the build id, a hash of version + ROM id + sim version, is
+checked by the server). `GE_NETBUILDID=<hex>` forces an id for dev tests only. An x86-64 and an arm64
+build stayed in step for 1200 frames when forced to the same id (D333); `tools_pc/net/nettest.sh` takes
+`GE_BIN_<k>` per instance, and `GE_DBG`-free arm64 runs go through a qemu wrapper as `GE_BIN`.
+
+## Known problems
+
+* Intermittent crash after a death near an armour pickup (D332), not fixed.
+* Not measured on the device: frame time, input feel, audio.
+
 ## Findings
 
-D323-D332 in `docs/dev/findings.md`.
+D323-D333 in `docs/dev/findings.md`.
