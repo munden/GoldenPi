@@ -2368,6 +2368,192 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
 
     struct GfxClipParameters clip_parameters = gfx_rapi->get_clip_parameters();
 
+    /* Per-triangle constants of the vertex emitter (they were recomputed for each of the 3 vertices), and a
+     * local output pointer: with -fno-strict-aliasing every buf_vbo[buf_vbo_len++] store forced a reload and
+     * store of the global length. GE_TRICHECK builds run the previous loop as well and compare the floats. */
+    struct TexEmit {
+        float us, vs, uls4, ult4, fw, fh, inv_w, inv_h, clamp_s, clamp_t;
+        bool w_p2, h_p2, cs, ct;
+    } te[2];
+    const bool persp = (rdp.other_mode_h & G_TP_PERSP) != 0;
+    const bool lin = (rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+    for (int t = 0; t < 2; t++) {
+        if (!used_textures[t]) {
+            continue;
+        }
+        const auto& tt = rdp.texture_tile[rdp.first_tile_index + gfx_lod_tile_offset(t)];
+        TexEmit& e = te[t];
+        const int shifts = tt.shifts, shiftt = tt.shiftt;
+        e.us = shifts == 0 ? 1.0f : shifts <= 10 ? 1.0f / (float)(1 << shifts) : (float)(1 << (16 - shifts));
+        e.vs = shiftt == 0 ? 1.0f : shiftt <= 10 ? 1.0f / (float)(1 << shiftt) : (float)(1 << (16 - shiftt));
+        e.uls4 = tt.uls / 4.0f;
+        e.ult4 = tt.ult / 4.0f;
+        e.fw = (float)tex_width[t];
+        e.fh = (float)tex_height[t];
+        e.w_p2 = tex_width[t] > 0 && (tex_width[t] & (tex_width[t] - 1)) == 0;
+        e.h_p2 = tex_height[t] > 0 && (tex_height[t] & (tex_height[t] - 1)) == 0;
+        e.inv_w = 1.0f / e.fw;
+        e.inv_h = 1.0f / e.fh;
+        e.cs = (tm & (1 << 2 * t)) != 0;
+        e.ct = (tm & (1 << (2 * t + 1))) != 0;
+        e.clamp_s = (tex_width2[t] - 0.5f) / tex_width[t];
+        e.clamp_t = (tex_height2[t] - 0.5f) / tex_height[t];
+    }
+    const size_t vbo_start = buf_vbo_len;
+    float* vo = buf_vbo + buf_vbo_len;
+
+    for (int i = 0; i < 3; i++) {
+        float z = v_arr[i]->z, w = v_arr[i]->w;
+        if (clip_parameters.z_is_from_0_to_1) {
+            z = (z + w) / 2.0f;
+        }
+
+        *vo++ = v_arr[i]->x;
+        *vo++ = clip_parameters.invert_y ? -v_arr[i]->y : v_arr[i]->y;
+        *vo++ = z;
+        *vo++ = w;
+
+        for (int t = 0; t < 2; t++) {
+            if (!used_textures[t]) {
+                continue;
+            }
+            const TexEmit& e = te[t];
+
+            float u = v_arr[i]->u * 0.03125f;   /* == u / 32.0f, exact */
+            float v = v_arr[i]->v * 0.03125f;
+            u *= e.us;                           /* shift: exact power-of-two scaling (or 1.0f) */
+            v *= e.vs;
+            u -= e.uls4;
+            v -= e.ult4;
+
+            if (wrap_s[t]) {
+                u = fmodf(u, wrap_tw[t]);
+                if (u < 0.0f) u += wrap_tw[t];
+                u += wrap_uls[t];
+                if (tex_width[t] > 0 && u > (float)tex_width[t]) u = (float)tex_width[t] - 0.5f;
+            }
+            if (wrap_t[t]) {
+                v = fmodf(v, wrap_th[t]);
+                if (v < 0.0f) v += wrap_th[t];
+                v += wrap_ult[t];
+                if (tex_height[t] > 0 && v > (float)tex_height[t]) v = (float)tex_height[t] - 0.5f;
+            }
+
+            if (!is_rect) {
+                if (!persp) {
+                    u *= 0.5f;
+                    v *= 0.5f;
+                }
+                if (lin) {
+                    u += 0.5f;
+                    v += 0.5f;
+                }
+            }
+
+            /* a division by a power of two is exactly a multiplication by its reciprocal */
+            *vo++ = e.w_p2 ? u * e.inv_w : u / e.fw;
+            *vo++ = e.h_p2 ? v * e.inv_h : v / e.fh;
+
+            if (e.cs) {
+                *vo++ = e.clamp_s;
+            }
+            if (e.ct) {
+                *vo++ = e.clamp_t;
+            }
+        }
+
+        if (use_fog) {
+            *vo++ = u8_div255[rdp.fog_color.r];
+            *vo++ = u8_div255[rdp.fog_color.g];
+            *vo++ = u8_div255[rdp.fog_color.b];
+            *vo++ = u8_div255[v_arr[i]->fog]; // fog factor
+        }
+
+        if (use_grayscale) {
+            *vo++ = u8_div255[rdp.grayscale_color.r];
+            *vo++ = u8_div255[rdp.grayscale_color.g];
+            *vo++ = u8_div255[rdp.grayscale_color.b];
+            *vo++ = u8_div255[rdp.grayscale_color.a]; // lerp interpolation factor (not alpha)
+        }
+
+        for (int j = 0; j < num_inputs; j++) {
+            struct RGBA* color = 0;
+            struct RGBA tmp = { 0 };
+            for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
+                switch (comb->shader_input_mapping[k][j]) {
+                        // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
+                        // (except LOD fraction).
+                    case G_CCMUX_PRIMITIVE:
+                        color = &rdp.prim_color;
+                        break;
+                    case G_CCMUX_SHADE:
+                        color = &v_arr[i]->color;
+                        break;
+                    case G_CCMUX_SHADE_ALPHA:
+                        tmp.r = tmp.g = tmp.b = v_arr[i]->color.a;
+                        color = &tmp;
+                        break;
+                    case G_CCMUX_ENVIRONMENT:
+                        color = &rdp.env_color;
+                        break;
+                    case G_CCMUX_PRIMITIVE_ALPHA: {
+                        tmp.r = tmp.g = tmp.b = rdp.prim_color.a;
+                        color = &tmp;
+                        break;
+                    }
+                    case G_CCMUX_ENV_ALPHA: {
+                        tmp.r = tmp.g = tmp.b = rdp.env_color.a;
+                        color = &tmp;
+                        break;
+                    }
+                    case G_CCMUX_PRIM_LOD_FRAC: {
+                        tmp.r = tmp.g = tmp.b = rdp.prim_lod_fraction;
+                        color = &tmp;
+                        break;
+                    }
+                    case G_CCMUX_LOD_FRACTION: {
+                        if (rdp.other_mode_h & G_TL_LOD) {
+                            // HACK: very roughly eyeballed based on the carpets in Defection
+                            // this is actually supposed to be calculated per pixel
+                            const float distance_frac = std::max(0.f, std::min(w / 1024.f, 1.f));
+                            tmp.r = tmp.g = tmp.b = tmp.a = (0.7f + distance_frac * 0.3f) * 255.f;
+                        } else {
+                            tmp.r = tmp.g = tmp.b = tmp.a = 255;
+                        }
+                        color = &tmp;
+                        break;
+                    }
+                    case G_ACMUX_PRIM_LOD_FRAC:
+                        tmp.a = rdp.prim_lod_fraction;
+                        color = &tmp;
+                        break;
+                    default:
+                        memset(&tmp, 0, sizeof(tmp));
+                        color = &tmp;
+                        break;
+                }
+                if (k == 0) {
+                    *vo++ = u8_div255[color->r];
+                    *vo++ = u8_div255[color->g];
+                    *vo++ = u8_div255[color->b];
+                } else {
+                    *vo++ = u8_div255[color->a];
+                }
+            }
+        }
+    }
+
+    buf_vbo_len = (size_t)(vo - buf_vbo);
+
+#ifdef GE_TRICHECK
+    /* reference: the unmodified loop; the emitted floats must be bit-identical */
+    {
+        static float scratch[32 * 3];
+        static unsigned long long okc, badc;
+        const size_t n = buf_vbo_len - vbo_start;
+        if (n <= sizeof(scratch) / sizeof(float)) {
+            memcpy(scratch, buf_vbo + vbo_start, n * sizeof(float));
+            buf_vbo_len = vbo_start;
     for (int i = 0; i < 3; i++) {
         float z = v_arr[i]->z, w = v_arr[i]->w;
         if (clip_parameters.z_is_from_0_to_1) {
@@ -2558,6 +2744,17 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
             }
         }
     }
+
+
+            if (buf_vbo_len - vbo_start != n || memcmp(scratch, buf_vbo + vbo_start, n * sizeof(float)) != 0) {
+                if (badc++ < 10) fprintf(stderr, "TRICHECK: emitted vertex data differs (n=%zu/%zu)\n", n, buf_vbo_len - vbo_start);
+            } else {
+                okc++;
+            }
+            if (((okc + badc) % 1000000) == 0) fprintf(stderr, "TRICHECK: ok=%llu bad=%llu\n", okc, badc);
+        }
+    }
+#endif
 
 #ifdef GE_GLVERIFY
     /* GE_GLVERIFY: every triangle of a batch must have been submitted under the same GL-visible state
