@@ -9,6 +9,9 @@
  */
 
 #include <stdlib.h>
+#ifdef GE_CALLGRIND
+#include <valgrind/callgrind.h>   /* profiling build only: -DGE_CALLGRIND=1 */
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -827,6 +830,20 @@ void videoPumpEvents(void)
         }
     }
 
+    /* GE_QUITFRAME=N (dev/profiling): leave cleanly after N presented frames,
+     * so callgrind/valgrind get a bounded run that still writes its data. */
+    {
+        static int quitFrame = -1;
+        if (quitFrame < 0) {
+            const char *q = getenv("GE_QUITFRAME");
+            quitFrame = (q && atoi(q) > 0) ? atoi(q) : 0;
+        }
+        if (quitFrame > 0 && (int)frames >= quitFrame) {
+            sysLogPrintf(LOG_INFO, "video: GE_QUITFRAME %d reached", quitFrame);
+            portQuit(0);
+        }
+    }
+
     /* pi-games menu: web-remote pipe, touch-corner / Start+Back / `q` leave.
      * Same clean-quit path as SDL_QUIT above (exit code 0). */
     if (pigamesPoll()) {
@@ -1030,6 +1047,28 @@ void videoEndFrame(void)
 
     ++frames;
     ++fpsNumFrames;
+
+#ifdef GE_CALLGRIND
+    /* GE_CGSTART=A GE_CGSTOP=B: with `valgrind --tool=callgrind --instr-atstart=no`
+     * only frames A..B are instrumented and dumped (the level load and the
+     * llvmpipe warm-up stay out of the profile). */
+    {
+        static int cgStart = -1, cgStop = 0;
+        if (cgStart < 0) {
+            const char *a = getenv("GE_CGSTART"), *b = getenv("GE_CGSTOP");
+            cgStart = a ? atoi(a) : 0;
+            cgStop = b ? atoi(b) : 0;
+        }
+        if (cgStart > 0 && (int)frames == cgStart) {
+            CALLGRIND_START_INSTRUMENTATION;
+            CALLGRIND_ZERO_STATS;
+        }
+        if (cgStop > 0 && (int)frames == cgStop) {
+            CALLGRIND_DUMP_STATS;
+            CALLGRIND_STOP_INSTRUMENTATION;
+        }
+    }
+#endif
 
     double now = wmAPI->get_time();
     if (fpsWindowStart == 0.0) {

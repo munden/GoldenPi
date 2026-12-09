@@ -17,6 +17,7 @@
 #include <PR/gbi.h>
 
 #include "glad/glad.h"
+#include "gl_count.h"   /* -DGE_GLCOUNT=1 only: per-frame GL call census */
 
 #include "gfx_cc.h"
 #include "gfx_rendering_api.h"
@@ -1163,6 +1164,7 @@ static void gfx_opengl_upload_texture(const uint8_t* rgba32_buf, uint32_t width,
     }
     if ((gen_mipmaps || current_filter_mode == FILTER_THREE_POINT) && current_mipmap_filter_mode != MIPMAP_DISABLED &&
         glGenerateMipmap != NULL && (gl_ext_npot || !npot)) {
+        GLC_BUMP(GenerateMipmap);
         glGenerateMipmap(GL_TEXTURE_2D);
     }
 }
@@ -1262,6 +1264,7 @@ static void gfx_opengl_set_depth_mode(bool depth_test, bool depth_update, bool d
 
 static void gfx_opengl_set_depth_range(float znear, float zfar) {
     if (glDepthRangef) {
+        GLC_BUMP(DepthRangef);
         glDepthRangef(znear, zfar);
     } else {
         glDepthRange(znear, zfar);
@@ -1451,7 +1454,7 @@ static void gfx_opengl_init(void) {
     gl_es = (val == SDL_GL_CONTEXT_PROFILE_ES);
 
     if (!(gl_es ? gladLoadGLES2Loader(gl_load_proc) : gladLoadGLLoader(gl_load_proc)) || glGetString == NULL ||
-        glEnable == NULL) {
+        glad_glEnable == NULL) {
         sysFatalError("Could not load OpenGL.\nReported SDL error: %s", SDL_GetError());
     }
 
@@ -1586,7 +1589,44 @@ static void gfx_opengl_start_frame(void) {
     frame_count++;
 }
 
+#ifdef GE_GLCOUNT
+static void gl_count_report(void) {
+    static unsigned frames = 0, every = 0;
+    static unsigned long long last[GLC_COUNT], last_buf, last_tex;
+    if (!every) {
+        const char* e = getenv("GE_GLCOUNT");
+        every = (e && atoi(e) > 0) ? (unsigned)atoi(e) : 120;
+    }
+    if (++frames % every) {
+        return;
+    }
+    static const char* names[GLC_COUNT] = {
+#define X(n) #n,
+        GLC_LIST(X)
+#undef X
+    };
+    char line[1024];
+    size_t o = (size_t)snprintf(line, sizeof line, "[GLC] f=%u/%u", frames, every);
+    for (int i = 0; i < GLC_COUNT; i++) {
+        const double per = (double)(ge_glc_n[i] - last[i]) / every;
+        last[i] = ge_glc_n[i];
+        if (per > 0 && o < sizeof line - 40) {
+            o += (size_t)snprintf(line + o, sizeof line - o, " %s=%.1f", names[i], per);
+        }
+    }
+    snprintf(line + o, sizeof line - o, " bufKB=%.1f texKB=%.1f",
+             (double)(ge_glc_buf_bytes - last_buf) / 1024.0 / every,
+             (double)(ge_glc_tex_bytes - last_tex) / 1024.0 / every);
+    last_buf = ge_glc_buf_bytes;
+    last_tex = ge_glc_tex_bytes;
+    fprintf(stderr, "%s\n", line);
+}
+#endif
+
 static void gfx_opengl_end_frame(void) {
+#ifdef GE_GLCOUNT
+    gl_count_report();
+#endif
     glFlush();
     if (gl_debug_errors) {
         gfx_opengl_drain_errors("end of frame");
