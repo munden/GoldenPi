@@ -12300,3 +12300,21 @@ OPEN: in roughly one 3-player duel run in three the game crashes shortly after a
 ## D333 — arm64 build under qemu and x86/arm64 lockstep (2026-12-09)
 
 `build-pi.sh` (own `BUILD_DIR`) builds `ge007.aarch64` with the online code unchanged. Two arm64 instances under `qemu-aarch64-static` (llvmpipe, Xvfb) went through lobby, START and 300 net frames with identical hashes. An x86-64 instance and an arm64 instance in the same lobby (match id forced equal with the dev variable `GE_NETBUILDID`, because the build id hashes the version string, which differs per build, so the lobby server refuses mixed builds by design) stayed in step for 1200 net frames including a duel with damage and deaths (hash 40c3efc6 on both). Not measured: real Pi frame time, touch/controller feel, audio, a long match, the public server.
+
+## D334 — Pi Zero 2 W optimisation pass (2026-12-09)
+
+Method: callgrind (`--instr-atstart=no`, `--separate-threads=yes`) over a 60-frame window on Dam (`GE_CGSTART=1300 GE_CGSTOP=1360`, `GE_QUITFRAME`, build with `-DGE_CALLGRIND`), split by `tools_pc/prof/cgsplit.py`; GL call census with `-DGE_GLCOUNT=1` (`[GLC]` lines). Instruction counts on x86-64, not time on the Pi; llvmpipe appears as libc/libgl on the render thread and is not our code, so only fast3d + game + audio count as own code. Runs are not pixel- or window-reproducible (`GE_DETERM` still differs between two identical binaries), so the windows are comparable only to a few percent.
+
+Changes (one commit each), Dam, Ir per frame:
+- `PORT_GETENV` (`port/include/portenv.h`): the `GE_*` probes called `getenv()` per use, about 500 calls per frame from `modelGetNodeRwData` alone. Game thread 2.25M -> 0.79M (-65%); audio thread getenv cost 0.47M -> 0.03M (gone).
+- Palette hash on `gDPLoadTLUT` only when entries changed, word-wise hash: about 0.7M per frame less in fast3d.
+- `u8_div255` table, vertex emitter with per-triangle constants and a local output pointer (no reload of the global length because of `-fno-strict-aliasing`): small, inside gfx_sp_tri1.
+- Texture unit/binding shadow (ActiveTexture 230 -> 155, BindTexture 230 -> 180 per frame) and vertex-attribute shadow (enable/disable 310 -> 34, pointer 310 -> 172 per frame).
+- No batch flush when a texture re-import selects the texture already bound: draws and glBufferData 130 -> 120 per frame.
+- Render thread own code (fast3d+game+audio) 5.61M -> 4.75M per frame (-15%); gfx_sp_tri1 3.36M -> 3.05M; libgl 4.33M -> 3.89M.
+
+Checked: GE_GLVERIFY (real glGet* state vs intended state before every draw, plus per-triangle batch signature) zero mismatches on Dam, a 4-player split and Dam at 320x240, negative control caught; GE_TRICHECK (old vertex loop kept and memcmp'd) zero diffs on Dam, Frigate, Facility, MP4, menu; mixed baseline/new 3-instance duel lockstep hashes equal; menu and lobby screenshots pixel-identical. arm64 build (`build-pi.sh`) under qemu: solo Dam 150 frames clean, 2-instance duel hash equal at frame 600.
+
+Not done / dropped: merging draws (the ~12 triangles per draw come from real texture or program changes; glBufferData orphaning per draw is the right pattern on a tile-based VC4); compiler flags (-O3/LTO cannot be measured for A53 here). A cache of the derived render state in gfx_sp_tri1 (about 0.8M per frame, 290 Ir per triangle) was designed but not implemented: the section has flush and GL side effects and many probes, so proving it equivalent needs its own TRICHECK-style compare. Nothing measured on the real Pi.
+
+New dev knobs: `GE_QUITFRAME`, `GE_GLCOUNT`, `GE_CGSTART/GE_CGSTOP`, `GE_GLVERIFY`, `GE_TRICHECK` (the last two need their debug builds).
