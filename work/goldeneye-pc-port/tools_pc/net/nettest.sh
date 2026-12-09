@@ -17,6 +17,7 @@ if [ -z "${NOLOBBY:-}" ]; then
 fi
 k=1
 while [ $k -le "$N" ]; do
+  eval IB=\${GE_BIN_$k:-$BIN}   # per-instance binary (e.g. x86 and arm64 in one match)
   GE_NETPORT=$PORT GE_NETNAME=P$k sh "$HERE/mkinst.sh" "$OUT/i$k" ${W:-320} ${H:-240}
   if [ $k = 1 ]; then M=host; else M=join; fi
   if [ -n "${SHOTAT:-}" ]; then
@@ -27,7 +28,7 @@ while [ $k -le "$N" ]; do
         timeout "$((SECS+20))" "$BIN" > run.log 2>&1 ) &
   else
     ( cd "$OUT/i$k" && GE_NETTEST=$M GE_NETPLAYERS=$N GE_NETSLOT=$k SHOT_DIR=$OUT/i$k \
-        timeout "$((SECS+20))" xvfb-run -a "$BIN" > run.log 2>&1 ) &
+        timeout "$((SECS+20))" xvfb-run -a "$IB" > run.log 2>&1 ) &
   fi
   PIDS="$PIDS $!"
   k=$((k+1))

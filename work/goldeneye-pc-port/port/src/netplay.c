@@ -280,7 +280,7 @@ static int duelAt(void)    /* dev: GE_NETDUEL=<net frame> face everybody at play
 
 static void localPad(uint32_t frame, Pad *p)
 {
-    if (duelAt() && frame >= (uint32_t)duelAt()) { p->sx = 0; p->sy = 0; p->btn = (uint16_t)(0x0008 | ((frame % 12) < 4 ? 0x2000 : 0)); return; }
+    if (duelAt() && frame >= (uint32_t)duelAt()) { p->sx = 0; p->sy = 0; p->btn = (uint16_t)((envInt("GE_NETDUELLINE", 0) ? 0 : 0x0008) | ((frame % 12) < 4 ? 0x2000 : 0)); return; }
     if (M.bot) { botPad(M.you, frame, p); }
     else {
         int8_t sx, sy; uint16_t b;
@@ -705,16 +705,36 @@ static void mpMeet(void)
     struct player *p0 = g_playerPointers[0];
     int k;
     float meetDist = (float)envInt("GE_NETDUELDIST", 170);
+    int line = envInt("GE_NETDUELLINE", 0);   /* players in a row along p0's view instead of around it */
     if (!p0 || !p0->prop) return;
+    if (line) {   /* turn player 0 towards open space so everybody stands in clear view */
+        int ang, bestAng = -1;
+        float need = meetDist * (float)(M.n - 1) + 60.0f;
+        for (ang = 0; ang < 360 && bestAng < 0; ang += 15) {
+            float r = ((float)ang) * 0.01745329252f;
+            float ex = p0->prop->pos.x - need * sinf(r), ez = p0->prop->pos.z + need * cosf(r), y = p0->prop->pos.y;
+            StandTile *stn = p0->prop->stan;
+            stanResetHits();
+            if (stanTestLineUnobstructed(&stn, p0->prop->pos.x, p0->prop->pos.z, ex, ez,
+                    CDTYPE_OBJS | CDTYPE_DOORS | CDTYPE_PATHBLOCKER | CDTYPE_AIOPAQUE, y, y, y, y) != 0) bestAng = ang;
+        }
+        if (bestAng >= 0) {
+            float rad = ((float)bestAng) * 0.01745329252f;
+            p0->vv_theta = (float)bestAng;
+            p0->field_488.theta_transform.x = -sinf(rad); p0->field_488.theta_transform.y = 0.0f; p0->field_488.theta_transform.z = cosf(rad);
+        }
+        sysLogPrintf(LOG_NOTE, "duel: p0 turned to %d deg (clear line of %.0f)", bestAng, (double)need);
+    }
     for (k = 1; k < M.n; k++) {
         struct player *pk = g_playerPointers[k];
         coord3d pos;
         if (!pk || !pk->prop) continue;
         set_cur_player(k);
         {
-            float th = p0->vv_theta * 0.01745329252f, a = th + 1.5707963f * (float)(k - 1);
-            pos.x = p0->prop->pos.x - meetDist * sinf(a); pos.z = p0->prop->pos.z + meetDist * cosf(a);
-            pk->vv_theta = p0->vv_theta + 180.0f + 90.0f * (float)(k - 1);   /* face p0 */
+            float th = p0->vv_theta * 0.01745329252f, a = line ? th : th + 1.5707963f * (float)(k - 1);
+            float dd = line ? meetDist * (float)k : meetDist;
+            pos.x = p0->prop->pos.x - dd * sinf(a); pos.z = p0->prop->pos.z + dd * cosf(a);
+            pk->vv_theta = p0->vv_theta + 180.0f + (line ? 0.0f : 90.0f * (float)(k - 1));   /* face p0 */
             if (pk->vv_theta >= 360.f) pk->vv_theta -= 360.f;
         }
         pos.y = p0->prop->pos.y;
