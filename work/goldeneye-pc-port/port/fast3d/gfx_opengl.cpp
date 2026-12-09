@@ -25,6 +25,53 @@
 
 using namespace std;
 
+/* Texture unit / binding shadow. On VC4 every GL call costs CPU in the driver, and the renderer
+ * re-issued glActiveTexture + glBindTexture for every tile of every material change even when the
+ * unit and texture were already current (Dam: ~230 binds and ~230 unit switches per frame, about
+ * half redundant). Every glActiveTexture/glBindTexture/glDeleteTextures in this file goes through
+ * these wrappers (macros below), so the shadow always equals the real GL state and a skipped call
+ * can never leave a different state than the issued one would have. Only GL_TEXTURE_2D on units
+ * 0..GL_SHADOW_UNITS-1 is shadowed; anything else is passed through and the shadow is dropped. */
+#define GL_SHADOW_UNITS 8
+static GLenum gl_sh_unit = 0;                                  /* 0 = unknown (first call always issues) */
+static GLuint gl_sh_tex[GL_SHADOW_UNITS];
+static bool gl_sh_tex_known[GL_SHADOW_UNITS];
+static void gl_sh_active_texture(GLenum unit) {
+    if (unit != gl_sh_unit) {
+        glActiveTexture(unit);
+        gl_sh_unit = unit;
+    }
+}
+static void gl_sh_bind_texture(GLenum target, GLuint id) {
+    const GLenum u = gl_sh_unit - GL_TEXTURE0;
+    if (target != GL_TEXTURE_2D || u >= GL_SHADOW_UNITS) {
+        glBindTexture(target, id);
+        if (target == GL_TEXTURE_2D) {
+            for (int i = 0; i < GL_SHADOW_UNITS; i++) gl_sh_tex_known[i] = false;
+        }
+        return;
+    }
+    if (!gl_sh_tex_known[u] || gl_sh_tex[u] != id) {
+        glBindTexture(target, id);
+        gl_sh_tex[u] = id;
+        gl_sh_tex_known[u] = true;
+    }
+}
+static void gl_sh_delete_textures(GLsizei n, const GLuint* ids) {
+    glDeleteTextures(n, ids);
+    for (GLsizei k = 0; k < n; k++) {
+        for (int i = 0; i < GL_SHADOW_UNITS; i++) {
+            if (gl_sh_tex_known[i] && gl_sh_tex[i] == ids[k]) gl_sh_tex[i] = 0;   /* GL rebinds 0 */
+        }
+    }
+}
+#undef glActiveTexture
+#undef glBindTexture
+#undef glDeleteTextures
+#define glActiveTexture(u) gl_sh_active_texture(u)
+#define glBindTexture(t, i) gl_sh_bind_texture(t, i)
+#define glDeleteTextures(n, ids) gl_sh_delete_textures(n, ids)
+
 struct ShaderProgram {
     GLuint opengl_program_id;
     uint8_t num_inputs;
