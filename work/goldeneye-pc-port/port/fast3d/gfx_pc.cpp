@@ -170,7 +170,8 @@ static struct RDP {
     uint16_t palette[256];
     const uint8_t* palette_addrs[2];
     uint32_t palette_fmt;
-    uint32_t palette_hash; /* D217: FNV-1a of palette[], refreshed in gfx_dp_load_tlut */
+    uint32_t palette_hash; /* D217: content hash of palette[], refreshed in gfx_dp_load_tlut */
+    bool palette_hash_valid;
     struct {
         const uint8_t* addr;
         uint8_t fmt; /* D229: was dropped before; needed to track CI sources */
@@ -2905,8 +2906,11 @@ static void gfx_dp_load_tlut(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t 
 
     const uint16_t *src = base;
     uint16_t *dst = rdp.palette + palofs;
+    uint16_t pal_diff = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        *dst++ = PD_BE16(*src++);
+        const uint16_t nv = PD_BE16(*src++);
+        pal_diff |= (uint16_t)(nv ^ *dst);
+        *dst++ = nv;
     }
 
     /* D217: refresh the palette-content hash that keys the CI texture cache.
@@ -2914,16 +2918,23 @@ static void gfx_dp_load_tlut(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t 
      * different content between weapon / character model materials; the CI
      * TextureCacheKey keys on the source *address*, so without a content hash a
      * later material can take a stale cache HIT decoded against an earlier
-     * palette. gDPLoadTLUT is rare relative to draws, so hashing the whole
-     * 512-byte table here keeps the per-texel path untouched. */
-    {
-        uint32_t h = 2166136261u;
-        const uint8_t *pb = (const uint8_t *)rdp.palette;
-        for (uint32_t k = 0; k < sizeof(rdp.palette); ++k) {
-            h ^= pb[k];
-            h *= 16777619u;
+     * palette.
+     * Profiling (callgrind, Dam, ~640k instructions/frame = ~12% of fast3d) showed
+     * gDPLoadTLUT is NOT rare: the old byte-wise FNV over the whole 512-byte table
+     * ran on every load, serialised on a multiply per byte. Now (a) a load that
+     * rewrites identical entries keeps the previous hash (same content, same key),
+     * and (b) otherwise the table is hashed 64 bits at a time. Only equality of
+     * hashes matters (it is a cache key), the numeric value does not. */
+    if (pal_diff || !rdp.palette_hash_valid) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (uint32_t k = 0; k < sizeof(rdp.palette) / sizeof(uint64_t); ++k) {
+            uint64_t w;
+            memcpy(&w, (const uint8_t *)rdp.palette + k * sizeof(uint64_t), sizeof w);
+            h = (h ^ w) * 0x100000001b3ull;
+            h ^= h >> 29;
         }
-        rdp.palette_hash = h;
+        rdp.palette_hash = (uint32_t)(h ^ (h >> 32));
+        rdp.palette_hash_valid = true;
     }
 
     rdp.textures_changed[0] = rdp.textures_changed[1] = true;
