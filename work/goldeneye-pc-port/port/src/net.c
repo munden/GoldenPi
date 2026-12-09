@@ -91,11 +91,7 @@ static struct {
     char     name[NET_NAME_LEN + 1];
     uint32_t buildId;
 
-    /* connect thread */
-    SDL_Thread *thr;
-    volatile int thrDone;        /* 0 running, 1 ok, 2 failed */
-    volatile int thrFd;
-    char     thrErr[128];
+    struct ConnJob *job;         /* connect in progress (its own thread), or NULL */
 
     uint8_t  rx[RX_MAX];
     int      rxLen;
@@ -117,7 +113,7 @@ static struct {
     int      gotEnded;
     int      gotErr;    int errCode; char errText[96];
     NetMatchSink sink;
-} N = { .fd = -1, .thrFd = -1 };
+} N = { .fd = -1 };
 
 static void setErr(const char *s)
 {
@@ -128,53 +124,82 @@ static void setErr(const char *s)
     N.lobbySerial++;
 }
 
+/* The lookup and the connect can take many seconds (slow DNS, a firewall that drops the port), so they run on
+ * their own thread and the game never waits for them: netStop() abandons a job that is still running and the
+ * thread cleans up after itself. state: 0 running, 1 connected, 2 failed, 3 abandoned. */
+typedef struct ConnJob {
+    SDL_atomic_t state;
+    SDL_Thread *thr;
+    char host[128];
+    int  port;
+    int  fd;
+    char err[128];
+} ConnJob;
+
+static int connectOne(const struct addrinfo *ai)
+{
+    int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    int rc;
+    if (s < 0) return -1;
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+    if (rc < 0 && errno == EINPROGRESS) {
+        fd_set wf;
+        struct timeval tv = { 6, 0 };
+        FD_ZERO(&wf);
+        FD_SET(s, &wf);
+        if (select(s + 1, NULL, &wf, NULL, &tv) > 0) {
+            int soerr = 0; socklen_t sl = sizeof soerr;
+            getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+            rc = soerr ? -1 : 0;
+        } else rc = -1;
+    }
+    if (rc == 0) return s;
+    close(s);
+    return -1;
+}
+
 static int connectThread(void *arg)
 {
-    (void)arg;
+    ConnJob *j = arg;
     char portStr[16];
-    struct addrinfo hints, *res = NULL, *ai;
-    int fd = -1;
-    snprintf(portStr, sizeof portStr, "%d", N.port);
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(N.host, portStr, &hints, &res) != 0 || !res) {
-        snprintf(N.thrErr, sizeof N.thrErr, "cannot find server %s", N.host);
-        N.thrDone = 2;
-        return 0;
+    int fd = -1, found = 0, pass;
+    snprintf(portStr, sizeof portStr, "%d", j->port);
+    /* IPv4 first (the lobby server listens on IPv4), then whatever else the name has */
+    for (pass = 0; pass < 2 && fd < 0 && SDL_AtomicGet(&j->state) == 0; pass++) {
+        struct addrinfo hints, *res = NULL, *ai;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = pass == 0 ? AF_INET : AF_INET6;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(j->host, portStr, &hints, &res) != 0 || !res) continue;
+        found = 1;
+        for (ai = res; ai && fd < 0 && SDL_AtomicGet(&j->state) == 0; ai = ai->ai_next) fd = connectOne(ai);
+        freeaddrinfo(res);
     }
-    for (ai = res; ai; ai = ai->ai_next) {
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s < 0) continue;
-        /* non-blocking connect with a 8 s timeout */
-        int fl = fcntl(s, F_GETFL, 0);
-        fcntl(s, F_SETFL, fl | O_NONBLOCK);
-        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
-        if (rc < 0 && errno == EINPROGRESS) {
-            fd_set wf;
-            struct timeval tv = { 8, 0 };
-            FD_ZERO(&wf);
-            FD_SET(s, &wf);
-            if (select(s + 1, NULL, &wf, NULL, &tv) > 0) {
-                int soerr = 0; socklen_t sl = sizeof soerr;
-                getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-                rc = soerr ? -1 : 0;
-            } else rc = -1;
-        }
-        if (rc == 0) { fd = s; break; }
-        close(s);
+    if (fd >= 0) {
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    } else {
+        snprintf(j->err, sizeof j->err, found ? "cannot connect to %s" : "cannot find server %s", j->host);
     }
-    freeaddrinfo(res);
-    if (fd < 0) {
-        snprintf(N.thrErr, sizeof N.thrErr, "cannot connect to %s", N.host);
-        N.thrDone = 2;
-        return 0;
+    j->fd = fd;
+    if (!SDL_AtomicCAS(&j->state, 0, fd >= 0 ? 1 : 2)) {   /* abandoned: nobody is waiting for the result */
+        if (fd >= 0) close(fd);
+        free(j);
     }
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    N.thrFd = fd;
-    N.thrDone = 1;
     return 0;
+}
+
+/* forget the running connect job without waiting for it */
+static void dropJob(void)
+{
+    ConnJob *j = N.job;
+    if (!j) return;
+    N.job = NULL;
+    if (SDL_AtomicCAS(&j->state, 0, 3)) { SDL_DetachThread(j->thr); return; }   /* still running: it frees itself */
+    SDL_WaitThread(j->thr, NULL);                                                /* already finished: returns at once */
+    if (j->fd >= 0) close(j->fd);
+    free(j);
 }
 
 static void txMsg(uint8_t type, const void *payload, int len)
@@ -331,23 +356,24 @@ int netStart(const char *host, int port, const char *name, uint32_t buildId)
     snprintf(N.name, sizeof N.name, "%s", name && *name ? name : "PLAYER");
     N.buildId = buildId;
     N.err[0] = 0;
-    N.thrDone = 0;
-    N.thrFd = -1;
     N.rxLen = N.txLen = 0;
     N.gotStart = N.gotEnded = N.gotErr = 0;
     N.state = NETC_CONNECTING;
     N.lastRx = sysGetMicroseconds();
-    N.thr = SDL_CreateThread(connectThread, "netconnect", NULL);
-    if (!N.thr) { setErr("cannot start network thread"); return -1; }
+    N.job = calloc(1, sizeof *N.job);
+    if (!N.job) { setErr("out of memory"); return -1; }
+    snprintf(N.job->host, sizeof N.job->host, "%s", N.host);
+    N.job->port = N.port;
+    N.job->fd = -1;
+    N.job->thr = SDL_CreateThread(connectThread, "netconnect", N.job);
+    if (!N.job->thr) { free(N.job); N.job = NULL; setErr("cannot start network thread"); return -1; }
     sysLogPrintf(LOG_NOTE, "net: connecting to %s:%d as %s build %08x", N.host, N.port, N.name, buildId);
     return 0;
 }
 
 void netStop(void)
 {
-    if (N.thr) { SDL_WaitThread(N.thr, NULL); N.thr = NULL; }
-    if (N.thrFd >= 0 && N.fd < 0) close(N.thrFd);
-    N.thrFd = -1;
+    dropJob();
     if (N.fd >= 0) { flushTx(); close(N.fd); N.fd = -1; }
     N.state = NETC_OFF;
     N.err[0] = 0;
@@ -363,13 +389,17 @@ int netPump(void)
 {
     uint64_t now = sysGetMicroseconds();
 
-    if (N.state == NETC_CONNECTING && N.fd < 0 && N.thrDone) {
-        SDL_WaitThread(N.thr, NULL);
-        N.thr = NULL;
-        if (N.thrDone == 1) {
+    if (N.state == NETC_CONNECTING && N.fd < 0 && N.job && SDL_AtomicGet(&N.job->state) != 0) {
+        ConnJob *j = N.job;
+        int ok = SDL_AtomicGet(&j->state) == 1;
+        char why[128];
+        N.job = NULL;
+        SDL_WaitThread(j->thr, NULL);
+        snprintf(why, sizeof why, "%s", j->err);
+        if (ok) N.fd = j->fd;
+        free(j);
+        if (ok) {
             uint8_t hello[21];
-            N.fd = N.thrFd;
-            N.thrFd = -1;
             fcntl(N.fd, F_SETFL, fcntl(N.fd, F_GETFL, 0) | O_NONBLOCK);
             hello[0] = 1;
             hello[1] = N.buildId & 255; hello[2] = (N.buildId >> 8) & 255;
@@ -380,7 +410,7 @@ int netPump(void)
             N.lastRx = now;
             N.lastPing = now;
         } else {
-            setErr(N.thrErr);
+            setErr(why);
         }
     }
     if (N.fd < 0) return N.state;
@@ -419,7 +449,8 @@ int netPump(void)
         N.lastPing = now;
         flushTx();
     }
-    if (N.state == NETC_CONNECTING && N.fd >= 0 && now - N.lastRx > 10000000) setErr("the server did not answer");
+    if (N.state == NETC_CONNECTING && N.fd >= 0 && now - N.lastRx > 8000000) setErr("the server did not answer");
+    else if (N.state == NETC_CONNECTING && N.fd < 0 && now - N.lastRx > 20000000) { dropJob(); setErr("cannot reach the server"); }
     else if (N.state == NETC_ONLINE && now - N.lastRx > 25000000) setErr("the server stopped answering");
     return N.state;
 }
