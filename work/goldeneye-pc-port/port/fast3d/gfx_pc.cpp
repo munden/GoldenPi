@@ -568,17 +568,34 @@ void gfx_texture_cache_clear() {
     memset(rendering_state.textures, 0, sizeof(rendering_state.textures));
 }
 
+/* unit i currently has a framebuffer texture (G_SETTIMG_FB_EXT) selected, not a cache texture */
+static bool gfx_fb_tex_bound[2];
+#ifdef GE_GLVERIFY
+static uint32_t gfx_dbg_batch_tex_v[2];
+extern "C" uint32_t gfx_dbg_batch_tex(int u) { return gfx_dbg_batch_tex_v[u]; }
+#endif
+
 static bool gfx_texture_cache_lookup(int i, const TextureCacheKey& key) {
     TextureCacheMap::iterator it = gfx_texture_cache.map.find(key);
     TextureCacheNode** n = &rendering_state.textures[i];
 
     if (it != gfx_texture_cache.map.end()) {
+        /* Draw-call merging: the caller no longer flushes before every import. Re-selecting the texture
+         * that is already current changes no GL state, so buffered triangles stay in the same draw;
+         * anything else (a different texture, or a framebuffer texture on this unit) flushes first. */
+        if (gfx_fb_tex_bound[i] || *n != &*it) {
+            gfx_flush();
+        }
+        gfx_fb_tex_bound[i] = false;
         gfx_rapi->select_texture(i, it->second.texture_id, it->second.linear_filter);
         *n = &*it;
         gfx_texture_cache.lru.splice(gfx_texture_cache.lru.end(), gfx_texture_cache.lru,
                                      it->second.lru_location); // move to back
         return true;
     }
+
+    gfx_flush();   /* a new texture: eviction may recycle an id that buffered triangles still use, and the upload rebinds */
+    gfx_fb_tex_bound[i] = false;
 
     if (gfx_texture_cache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
@@ -2102,8 +2119,7 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
         const uint32_t tile = rdp.first_tile_index + gfx_lod_tile_offset(i);
         if (comb->used_textures[i]) {
             if (rdp.textures_changed[i]) {
-                gfx_flush();
-                import_texture(i, tile, false);
+                import_texture(i, tile, false);   /* flushes by itself when the bound texture really changes */
                 rdp.textures_changed[i] = false;
             }
 
@@ -2543,6 +2559,34 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
         }
     }
 
+#ifdef GE_GLVERIFY
+    /* GE_GLVERIFY: every triangle of a batch must have been submitted under the same GL-visible state
+     * (program, bound texture ids, blend, depth, viewport, scissor); gfx_opengl.cpp compares the batch's
+     * texture ids with what is really bound when the batch is drawn. */
+    {
+        struct DbgSig { uint32_t tex[2]; const void* prg; bool alpha, mod; uint8_t depth; struct XYWidthHeight vp, sc; };
+        DbgSig sig;
+        memset(&sig, 0, sizeof sig);
+        for (int u = 0; u < 2; u++) {
+            sig.tex[u] = !comb->used_textures[u] ? 0xFFFFFFFFu
+                       : gfx_fb_tex_bound[u] ? 0xFFFFFFFFu
+                       : rendering_state.textures[u] ? rendering_state.textures[u]->second.texture_id : 0u;
+        }
+        sig.prg = rendering_state.shader_program;
+        sig.alpha = rendering_state.alpha_blend; sig.mod = rendering_state.modulate;
+        sig.depth = rendering_state.depth_mode; sig.vp = rendering_state.viewport; sig.sc = rendering_state.scissor;
+        static DbgSig batch;
+        static unsigned long long tris, bad;
+        if (buf_vbo_num_tris == 0) {
+            batch = sig;
+            for (int u = 0; u < 2; u++) gfx_dbg_batch_tex_v[u] = sig.tex[u];
+        } else if (memcmp(&batch, &sig, sizeof sig) != 0) {
+            if (bad++ < 20) fprintf(stderr, "GLVERIFY: triangle state differs from its batch (tex %u/%u vs %u/%u)\n",
+                                    sig.tex[0], sig.tex[1], batch.tex[0], batch.tex[1]);
+        }
+        if (++tris % 500000 == 0) fprintf(stderr, "GLVERIFY: batch tris=%llu state mismatches=%llu\n", tris, bad);
+    }
+#endif
     if (++buf_vbo_num_tris == MAX_BUFFERED) {
         gfx_flush();
     }
@@ -3511,6 +3555,7 @@ static void gfx_run_dl(Gfx* cmd) {
             case G_SETTIMG_FB_EXT:
                 gfx_flush();
                 gfx_rapi->select_texture_fb(cmd->words.w1);
+                gfx_fb_tex_bound[0] = true;
                 rdp.textures_changed[0] = false;
                 rdp.textures_changed[1] = false;
                 break;

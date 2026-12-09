@@ -1391,6 +1391,7 @@ static void gfx_opengl_set_use_alpha(bool use_alpha, bool modulate) {
  * renderer would have set: the texture bound on units 0/1 (gl_bound_tex), the active program, and for
  * every attribute location enabled/size/stride/offset of gl_current_prg (all others disabled). Counts
  * mismatches, logs the first 20 and a summary every 120 frames. Bypasses the shadows (glad_ calls). */
+extern "C" uint32_t gfx_dbg_batch_tex(int u);
 static unsigned long long gl_vf_draws, gl_vf_bad;
 static void gl_verify_draw(void) {
     struct ShaderProgram* prg = gl_current_prg;
@@ -1405,6 +1406,17 @@ static void gl_verify_draw(void) {
         glad_glGetIntegerv(GL_TEXTURE_BINDING_2D, &cur);
         if ((GLuint)cur != gl_bound_tex[u]) {
             if (gl_vf_bad < 20) sysLogPrintf(LOG_WARNING, "GLVERIFY: unit %d bound %d expected %u", u, cur, gl_bound_tex[u]);
+            bad++;
+        }
+    }
+    glad_glActiveTexture((GLenum)act);
+    for (int u = 0; u < 2; u++) {   /* texture the batch's triangles were submitted with vs the real binding */
+        const uint32_t want_tex = gfx_dbg_batch_tex(u);
+        if (want_tex == 0xFFFFFFFFu || !prg->used_textures[u]) continue;
+        glad_glActiveTexture(GL_TEXTURE0 + u);
+        glad_glGetIntegerv(GL_TEXTURE_BINDING_2D, &cur);
+        if ((uint32_t)cur != want_tex) {
+            if (gl_vf_bad < 20) sysLogPrintf(LOG_WARNING, "GLVERIFY: batch submitted with texture %u on unit %d, drawn with %d", want_tex, u, cur);
             bad++;
         }
     }
