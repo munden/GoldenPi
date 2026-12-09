@@ -295,6 +295,10 @@ static constexpr float clampf(const float x, const float min, const float max) {
     return (x < min) ? min : (x > max) ? max : x;
 }
 
+/* u8_div255[v] == v / 255.0f exactly (filled with that very expression in gfx_init): the vertex
+ * emitter used to do four float divisions per vertex per colour. */
+static float u8_div255[256];
+
 static void gfx_flush(void) {
     if (buf_vbo_len > 0) {
         gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
@@ -2459,17 +2463,17 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
         }
 
         if (use_fog) {
-            buf_vbo[buf_vbo_len++] = rdp.fog_color.r / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.fog_color.g / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.fog_color.b / 255.0f;
-            buf_vbo[buf_vbo_len++] = v_arr[i]->fog / 255.0f; // fog factor
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.fog_color.r];
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.fog_color.g];
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.fog_color.b];
+            buf_vbo[buf_vbo_len++] = u8_div255[v_arr[i]->fog]; // fog factor
         }
 
         if (use_grayscale) {
-            buf_vbo[buf_vbo_len++] = rdp.grayscale_color.r / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.grayscale_color.g / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.grayscale_color.b / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.grayscale_color.a / 255.0f; // lerp interpolation factor (not alpha)
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.grayscale_color.r];
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.grayscale_color.g];
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.grayscale_color.b];
+            buf_vbo[buf_vbo_len++] = u8_div255[rdp.grayscale_color.a]; // lerp interpolation factor (not alpha)
         }
 
         for (int j = 0; j < num_inputs; j++) {
@@ -2529,11 +2533,11 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
                         break;
                 }
                 if (k == 0) {
-                    buf_vbo[buf_vbo_len++] = color->r / 255.0f;
-                    buf_vbo[buf_vbo_len++] = color->g / 255.0f;
-                    buf_vbo[buf_vbo_len++] = color->b / 255.0f;
+                    buf_vbo[buf_vbo_len++] = u8_div255[color->r];
+                    buf_vbo[buf_vbo_len++] = u8_div255[color->g];
+                    buf_vbo[buf_vbo_len++] = u8_div255[color->b];
                 } else {
-                    buf_vbo[buf_vbo_len++] = color->a / 255.0f;
+                    buf_vbo[buf_vbo_len++] = u8_div255[color->a];
                 }
             }
         }
@@ -3814,6 +3818,9 @@ extern "C" void gfx_get_screen_dimensions(uint32_t* w, uint32_t* h) {
 }
 
 extern "C" void gfx_init(const GfxInitSettings *settings) {
+    for (int i = 0; i < 256; i++) {
+        u8_div255[i] = i / 255.0f;
+    }
     gfx_wapi = settings->wapi;
     gfx_rapi = settings->rapi;
     gfx_wapi->init(&settings->window_settings);
